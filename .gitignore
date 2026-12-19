@@ -1,0 +1,40 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets (never commit API keys)
+.env
+.env.*
+!.env.example
+
+# Local databases and vector stores (upcoming phases)
+*.db
+*.sqlite
+*.sqlite3
+chroma_db/
+.chroma/
+
+# Frontend / Node.js (upcoming phases)
+node_modules/
+dist/
+build/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
