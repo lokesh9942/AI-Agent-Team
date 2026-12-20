@@ -16,6 +16,12 @@ from app.agents import (
     SearchTimeoutError,
     WebSearchError,
 )
+from app.api.dependencies import (
+    get_history_repository,
+    map_db_exception,
+    resolve_optional_repository,
+)
+from app.db import HistoryRepository
 
 router = APIRouter(tags=["Research"])
 
@@ -53,6 +59,15 @@ class ResearchRequest(BaseModel):
         description="Optional override (1-10) for the number of web search results to retrieve.",
         examples=[5],
     )
+    save_to_history: bool = Field(
+        default=True,
+        description="Automatically persist the generated research report to history.",
+    )
+    conversation_id: str | None = Field(
+        default=None,
+        description="Optional existing conversation UUID to record this question and report.",
+        examples=[None],
+    )
 
 
 class ResearchSectionResponse(BaseModel):
@@ -86,10 +101,18 @@ class ResearchResponse(BaseModel):
     web_search_used: bool = False
     sources_opened_verified: bool = False
     source_verification_note: str = ""
+    research_id: str | None = None
+    saved_to_history: bool = False
+    conversation_id: str | None = None
 
 
-
-def build_research_response(report: ResearchReport) -> ResearchResponse:
+def build_research_response(
+    report: ResearchReport,
+    *,
+    research_id: str | None = None,
+    saved_to_history: bool = False,
+    conversation_id: str | None = None,
+) -> ResearchResponse:
     """Convert an internal ResearchReport dataclass into a ResearchResponse model."""
     return ResearchResponse(
         question=report.question,
@@ -118,6 +141,9 @@ def build_research_response(report: ResearchReport) -> ResearchResponse:
         web_search_used=report.web_search_used,
         sources_opened_verified=report.sources_opened_verified,
         source_verification_note=report.source_verification_note,
+        research_id=research_id,
+        saved_to_history=saved_to_history,
+        conversation_id=conversation_id,
     )
 
 
@@ -126,7 +152,9 @@ def build_research_response(report: ResearchReport) -> ResearchResponse:
     response_model=ResearchResponse,
     summary="Generate a structured research report with the Research Agent",
     responses={
-        400: {"description": "Question, context, or search parameter is invalid."},
+        400: {"description": "Question, context, conversation_id, or search parameter is invalid."},
+        404: {"description": "Specified conversation_id was not found."},
+        500: {"description": "Saving the generated report or messages to the database failed."},
         502: {"description": "Web search API or Gemini report generation failed."},
         503: {"description": "Required API credentials are missing or the configured Gemini model is unavailable."},
         504: {"description": "Web search request timed out."},
@@ -135,8 +163,16 @@ def build_research_response(report: ResearchReport) -> ResearchResponse:
 def run_research(
     payload: ResearchRequest,
     agent: ResearchAgent = Depends(get_research_agent),
+    repo: HistoryRepository | None = Depends(get_history_repository),
 ) -> ResearchResponse:
-    """Run the Research Agent on a question and return a structured report."""
+    """Run the Research Agent on a question, optionally save to DB, and return a structured report."""
+    active_repo = resolve_optional_repository(repo)
+    if active_repo is not None and payload.conversation_id is not None:
+        try:
+            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+        except Exception as exc:
+            map_db_exception(exc)
+
     try:
         research_params = inspect.signature(agent.research).parameters
         if "use_web_search" in research_params and (
@@ -171,4 +207,23 @@ def run_research(
             detail=str(exc),
         ) from exc
 
-    return build_research_response(report)
+    saved_id: str | None = None
+    saved_conv_id: str | None = None
+    if active_repo is not None and (payload.save_to_history or payload.conversation_id is not None):
+        try:
+            saved_id, _created, saved_conv_id = active_repo.persist_interaction(  # type: ignore[union-attr]
+                report=report,
+                save_report=payload.save_to_history,
+                conversation_id=payload.conversation_id,
+                user_question=report.question,
+                assistant_content=report.to_markdown(),
+            )
+        except Exception as exc:
+            map_db_exception(exc)
+
+    return build_research_response(
+        report,
+        research_id=saved_id,
+        saved_to_history=bool(saved_id),
+        conversation_id=saved_conv_id,
+    )

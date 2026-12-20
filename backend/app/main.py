@@ -1,18 +1,39 @@
 """FastAPI application entry point for AI Agent Team – Smart Research & Study Assistant."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
-from app.api import plan_router, research_router, workflow_router
+from app.api import (
+    conversations_router,
+    history_router,
+    plan_router,
+    research_router,
+    workflow_router,
+)
+from app.db import init_database
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Ensure SQLite database tables are initialized automatically on startup."""
+    init_database()
+    yield
+
 
 app = FastAPI(
     title="AI Agent Team – Smart Research & Study Assistant",
     description="Backend API for the multi-agent research and study assistant.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.include_router(plan_router)
 app.include_router(research_router)
 app.include_router(workflow_router)
+app.include_router(history_router)
+app.include_router(conversations_router)
 
 
 @app.get("/", tags=["General"])

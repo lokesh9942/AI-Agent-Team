@@ -12,6 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import (  # noqa: E402
+    DEFAULT_DATABASE_URL,
     DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     DEFAULT_GEMINI_MAX_RETRIES,
     DEFAULT_GEMINI_MODEL,
@@ -172,6 +173,34 @@ class TestConfig(unittest.TestCase):
         ):
             with self.subTest(bad_env=bad_env):
                 with patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaises(ConfigurationError):
+                        get_settings(env_paths=())
+
+    def test_loads_and_validates_database_url_without_exposing_secrets(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = get_settings(env_paths=())
+        self.assertEqual(defaults.database_url, DEFAULT_DATABASE_URL)
+        self.assertTrue(defaults.resolved_database_url.startswith("sqlite:///"))
+        self.assertEqual(defaults.database_backend, "sqlite")
+
+        db_secret = "super-secret-db-password-987"
+        with patch.dict(
+            os.environ,
+            {"DATABASE_URL": f"postgresql://appuser:{db_secret}@localhost:5432/study_db"},
+            clear=True,
+        ):
+            pg_settings = get_settings(env_paths=())
+        self.assertEqual(pg_settings.database_backend, "postgresql")
+        self.assertNotIn(db_secret, repr(pg_settings))
+
+        for bad_db_env in (
+            {"DATABASE_URL": "not-a-sqlalchemy-url"},
+            {"DATABASE_URL": "sqlite:///./relative db with spaces.db"},
+            {"DATABASE_URL": "://missing-scheme"},
+            {"DATABASE_URL": "sqlite:///./"},
+        ):
+            with self.subTest(bad_db_env=bad_db_env):
+                with patch.dict(os.environ, bad_db_env, clear=True):
                     with self.assertRaises(ConfigurationError):
                         get_settings(env_paths=())
 

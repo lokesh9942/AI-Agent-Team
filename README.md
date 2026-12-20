@@ -2,15 +2,15 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 9 — Real Web Search in the Research Agent**
-> Added a modular `BaseSearchProvider` protocol and `TavilySearchProvider` (`backend/app/services/web_search.py`) so `ResearchAgent` retrieves real web sources (titles, original URLs, and snippets), validates and deduplicates links without inventing citations, passes snippets to Gemini for structured summarization, and exposes source metadata in `POST /research` and `POST /workflow`.
+> **Current Stage: Day 10 — Database and Conversation History**
+> Added a persistent SQLite + SQLAlchemy (`sqlalchemy==2.1.10`) database layer (`backend/app/db/`) that initializes tables automatically on FastAPI startup, stores deduplicated research history (`POST/GET/DELETE /history`) and multi-turn conversation messages in chronological order (`POST/GET/DELETE /conversations`), and integrates atomic persistence into `POST /research` and `POST /workflow`.
 
 ## Planned Tech Stack
 
-- **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`), Python `urllib.request`
+- **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`), SQLAlchemy (`sqlite` local database), Python `urllib.request`
 - **Web Search Provider:** Tavily Search REST API (`POST https://api.tavily.com/search`) via `BaseSearchProvider`
 - **Frontend (later):** React.js, Tailwind CSS
-- **Storage & Vector DB (later):** SQLite, ChromaDB
+- **Vector DB (later):** ChromaDB
 - **AI Provider:** Google Gemini API (`gemini-4-hydrogen` default, configurable via `GEMINI_MODEL`)
 
 ## Current Project Structure
@@ -24,19 +24,27 @@ AI-Agent-Team2/
 │   ├── .venv/                      # Isolated Python virtual environment (ignored by Git)
 │   ├── app/
 │   │   ├── __init__.py
-│   │   ├── main.py                 # FastAPI entry point (/, /health, /plan, /research, /workflow)
+│   │   ├── main.py                 # FastAPI entry point + DB startup initialization
 │   │   ├── core/
 │   │   │   ├── __init__.py
 │   │   │   └── config.py           # Secure .env loader and Settings dataclass
+│   │   ├── db/
+│   │   │   ├── __init__.py
+│   │   │   ├── database.py         # SQLAlchemy Engine, Base, startup create_all, sessions
+│   │   │   ├── models.py           # ResearchHistoryORM, ConversationORM, ConversationMessageORM
+│   │   │   └── repository.py       # HistoryRepository CRUD, deduplication, chronological queries
 │   │   ├── services/
 │   │   │   ├── __init__.py
 │   │   │   ├── gemini_client.py    # Official google-genai Interactions API wrapper
 │   │   │   └── web_search.py       # TavilySearchProvider + URL validation & deduplication
 │   │   ├── api/
 │   │   │   ├── __init__.py
+│   │   │   ├── dependencies.py     # Shared DB session/repository dependencies & error mapping
 │   │   │   ├── plan.py             # POST /plan endpoint (Team Manager)
-│   │   │   ├── research.py         # POST /research endpoint (Research Agent)
-│   │   │   └── workflow.py         # POST /workflow endpoint (Multi-Agent Orchestrator)
+│   │   │   ├── research.py         # POST /research endpoint (Research Agent + DB save)
+│   │   │   ├── workflow.py         # POST /workflow endpoint (Multi-Agent Orchestrator + DB save)
+│   │   │   ├── history.py          # POST/GET/DELETE /history endpoints
+│   │   │   └── conversations.py    # POST/GET/DELETE /conversations and /messages endpoints
 │   │   └── agents/
 │   │       ├── __init__.py
 │   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseWriterProvider, BaseReviewerProvider, BaseSpecialistAgent
@@ -59,7 +67,8 @@ AI-Agent-Team2/
 │   │   ├── test_workflow_api.py        # Integration tests for /workflow and existing endpoints
 │   │   ├── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
 │   │   ├── test_gemini_integration.py  # Day 8 mocked Gemini retries, timeouts, and validation tests
-│   │   └── test_web_search.py          # Day 9 mocked Tavily search, URL checks, and API tests
+│   │   ├── test_web_search.py          # Day 9 mocked Tavily search, URL checks, and API tests
+│   │   └── test_database.py            # Day 10 isolated SQLite history & conversation API tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -99,6 +108,9 @@ pip install -r requirements.txt
    WEB_SEARCH_MAX_RESULTS=5
    WEB_SEARCH_TIMEOUT_SECONDS=15
    WEB_SEARCH_DEPTH=basic
+
+   # Day 10 Database configuration (SQLite + SQLAlchemy)
+   DATABASE_URL=sqlite:///./ai_agent_team.db
    ```
 3. Never commit `.env` to Git—`.gitignore` already blocks `.env` and `.env.*`.
 4. To enable live web search, get a free Tavily API key from [Tavily](https://app.tavily.com/) and replace `your_tavily_api_key_here`.
@@ -118,6 +130,7 @@ pip install -r requirements.txt
 | `WEB_SEARCH_MAX_RESULTS` | `5` | `1` – `10` | Maximum search sources retrieved per question |
 | `WEB_SEARCH_TIMEOUT_SECONDS` | `15.0` | `1.0` – `60.0` | Timeout in seconds for web search HTTP requests |
 | `WEB_SEARCH_DEPTH` | `basic` | `basic`, `advanced` | Tavily search depth preset |
+| `DATABASE_URL` | `sqlite:///./ai_agent_team.db` | Valid SQLAlchemy URL | Local SQLite DB file (resolved under `backend/`) |
 
 > **Without API keys:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. If `TAVILY_API_KEY` is omitted and `use_web_search` is left `null`, `POST /research` runs with Gemini general knowledge (`web_search_used: false`). Explicitly requesting `"use_web_search": true` without `TAVILY_API_KEY`, or calling `POST /research` without `GEMINI_API_KEY`, returns `HTTP 503` instead of inventing fake results.
 
@@ -141,8 +154,18 @@ Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
 
 - `GET /health` — Check whether the backend is running.
 - `POST /plan` — Ask the Team Manager Agent to route a question and prepare a 3-agent workflow.
-- `POST /research` — Ask the Research Agent to generate a structured research report.
-- `POST /workflow` — Run the full 4-agent pipeline (`Team Manager → Research → Writer → Reviewer → Final Output`).
+- `POST /research` — Ask the Research Agent to generate a structured research report (auto-saves to history by default).
+- `POST /workflow` — Run the full 4-agent pipeline (`Team Manager → Research → Writer → Reviewer → Final Output`) and optionally save results.
+- `POST /history` — Save a structured research report manually (deduplicates identical reports).
+- `GET /history` — List saved research history with `limit` / `offset` pagination.
+- `GET /history/{research_id}` — Fetch one complete saved research report by UUID.
+- `DELETE /history/{research_id}` — Delete one saved research report by UUID.
+- `POST /conversations` — Create a new conversation session.
+- `GET /conversations` — List stored conversations ordered by `updated_at` with pagination.
+- `GET /conversations/{conversation_id}` — View conversation metadata and all messages chronologically.
+- `POST /conversations/{conversation_id}/messages` — Add a `user`, `assistant`, or `system` message.
+- `GET /conversations/{conversation_id}/messages` — Retrieve conversation messages in chronological order.
+- `DELETE /conversations/{conversation_id}` — Delete a conversation and cascade-delete its messages.
 
 ### Example: `POST /research`
 
@@ -315,6 +338,91 @@ Returns `execution_status: "completed"`, all 4 `stages`, plus `team_plan`, `rese
 
 **Missing API Key Response (`HTTP 200` graceful failure when `GEMINI_API_KEY` is not configured):**
 Returns `execution_status: "failed"`, `error_stage: "research"`, `error_code: "missing_api_key"`, `team_manager: completed`, `research: failed`, `writer: skipped`, `reviewer: skipped`, and `research_report: null` (never inventing fake research).
+
+## Database & Conversation History (Day 10)
+
+### Database Architecture
+
+- **Configuration & Lifecycle (`backend/app/db/database.py`):** Reads `DATABASE_URL` via `Settings` (defaulting to `backend/ai_agent_team.db`), enables SQLite `PRAGMA foreign_keys=ON` for cascade integrity, and automatically creates all tables during FastAPI `lifespan` startup (`init_database()`).
+- **ORM Models (`backend/app/db/models.py`):**
+  - `research_history` (`ResearchHistoryORM`): Stores `id` (UUID), `content_hash` (SHA-256 deduplication key), `question`, `title`, `request_summary`, `sections_json`, `conclusion`, `mode`, `model`, `web_search_used`, `sources_json`, `knowledge_basis`, `sources_opened_verified`, `source_verification_note`, and `created_at`.
+  - `conversations` (`ConversationORM`): Stores `id` (UUID), `title`, `created_at`, and `updated_at`.
+  - `conversation_messages` (`ConversationMessageORM`): Stores `id` (UUID), `conversation_id` (cascade FK), `sequence` (chronological index), `role`, `content`, nullable `research_id` FK, and `created_at`.
+- **Repository Separation (`backend/app/db/repository.py`):** `HistoryRepository` isolates all SQL queries, input validation, SHA-256 deduplication, atomic multi-table persistence (`persist_interaction`), and safe `DatabaseError` wrapping away from agents and HTTP routes.
+- **API Failure Safety:** Calling `POST /research` or `POST /workflow` with `"save_to_history": true` (default) or a `"conversation_id"` returns `HTTP 500` if persistence fails—never returning a false `HTTP 200` success response.
+
+### Database Setup & Inspecting Stored History
+
+1. Tables are created automatically when FastAPI starts (`uvicorn app.main:app --app-dir backend --reload`).
+2. `backend/*.db` files are ignored by `.gitignore` so local data is never committed.
+3. To inspect saved history via API, open Swagger UI at **http://127.0.0.1:8000/docs** or query `GET /history?limit=10&offset=0`.
+4. To inspect the SQLite file directly from PowerShell (from `d:\AI-Agent-Team2`):
+   ```powershell
+   .\backend\.venv\Scripts\python.exe -c "import sqlite3; conn=sqlite3.connect('backend/ai_agent_team.db'); print(conn.execute('SELECT id, title, created_at FROM research_history ORDER BY created_at DESC LIMIT 5').fetchall())"
+   ```
+
+### Example: Save & Paginate Research History
+
+**`POST /history` Request:**
+```json
+{
+  "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "title": "Photosynthesis Overview",
+  "request_summary": "Explains light reactions and the Calvin cycle.",
+  "sections": [
+    {
+      "heading": "Light Reactions",
+      "key_points": [
+        "Chlorophyll captures solar energy inside thylakoid membranes.",
+        "Water molecules split to produce ATP, NADPH, and oxygen."
+      ]
+    }
+  ],
+  "conclusion": "Photosynthesis stores light energy as chemical bonds in glucose.",
+  "mode": "gemini",
+  "model": "gemini-4-hydrogen",
+  "sources": [],
+  "knowledge_basis": "gemini_general_knowledge",
+  "web_search_used": false
+}
+```
+
+**`POST /history` Response (`HTTP 201` on create, `HTTP 200` with `"duplicate": true` on repeat):**
+```json
+{
+  "id": "b6d9f1b4-3c6b-4b24-9c42-9b8f38d58c1a",
+  "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "title": "Photosynthesis Overview",
+  "saved": true,
+  "duplicate": false,
+  "created_at": "2026-12-20T14:30:00Z"
+}
+```
+
+**`GET /history?limit=5&offset=0` Response:** Returns `{ "items": [...], "total": 1, "limit": 5, "offset": 0, "has_more": false }`.
+
+### Example: Conversations & Chronological Messages
+
+```powershell
+# 1. Create a conversation
+POST /conversations
+{"title": "Biology Study Session"}
+
+# 2. Add messages or pass "conversation_id" to POST /research or POST /workflow
+POST /conversations/{conversation_id}/messages
+{"role": "user", "content": "Explain the Calvin cycle step by step."}
+
+# 3. Retrieve messages in chronological order
+GET /conversations/{conversation_id}/messages
+```
+
+- Invalid UUID format on `{research_id}` or `{conversation_id}` returns `HTTP 400`; nonexistent valid UUIDs return `HTTP 404`.
+
+### Database Limitations
+
+- **Local single-file SQLite default:** Best for local development and single-process study use; production multi-worker deployments would point `DATABASE_URL` to a client/server database (such as PostgreSQL).
+- **Schema migrations:** Tables are created automatically via `Base.metadata.create_all`; column-level schema changes on an existing database would later benefit from Alembic migrations.
+- **No user authentication yet:** Saved history and conversations are stored in a shared local database without per-user accounts or vector embeddings (ChromaDB semantic retrieval comes in a later stage).
 
 ## Running Tests
 

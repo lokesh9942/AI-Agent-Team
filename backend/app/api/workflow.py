@@ -17,8 +17,14 @@ from app.agents import (
     WorkflowType,
     WritingStyle,
 )
+from app.api.dependencies import (
+    get_history_repository,
+    map_db_exception,
+    resolve_optional_repository,
+)
 from app.api.plan import PlanResponse, WorkflowStepResponse
 from app.api.research import ResearchResponse, build_research_response
+from app.db import HistoryRepository
 
 router = APIRouter(tags=["Workflow"])
 
@@ -75,6 +81,15 @@ class WorkflowRequest(BaseModel):
             "Optional toggle for live web search in the Research stage. None uses auto mode "
             "(runs search only when TAVILY_API_KEY is configured)."
         ),
+        examples=[None],
+    )
+    save_to_history: bool = Field(
+        default=True,
+        description="Automatically save generated research reports to persistent history.",
+    )
+    conversation_id: str | None = Field(
+        default=None,
+        description="Optional existing conversation UUID to store the prompt and final workflow output.",
         examples=[None],
     )
 
@@ -193,6 +208,9 @@ class WorkflowResponse(BaseModel):
     error: str | None = None
     error_stage: str | None = None
     error_code: str | None = None
+    research_id: str | None = None
+    saved_to_history: bool = False
+    conversation_id: str | None = None
 
 
 @router.post(
@@ -200,14 +218,24 @@ class WorkflowResponse(BaseModel):
     response_model=WorkflowResponse,
     summary="Run an intelligent, dynamic multi-agent workflow",
     responses={
-        400: {"description": "Question or workflow configuration is invalid."},
+        400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
+        404: {"description": "Specified conversation_id was not found."},
+        500: {"description": "Saving workflow results to the database failed."},
     },
 )
 def run_multi_agent_workflow(
     payload: WorkflowRequest,
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
+    repo: HistoryRepository | None = Depends(get_history_repository),
 ) -> WorkflowResponse:
     """Classify the request, select required agents, execute them with progress tracking, and return results."""
+    active_repo = resolve_optional_repository(repo)
+    if active_repo is not None and payload.conversation_id is not None:
+        try:
+            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+        except Exception as exc:
+            map_db_exception(exc)
+
     run_params = inspect.signature(orchestrator.run_workflow).parameters
     run_kwargs = {
         "workflow_type": payload.workflow_type,
@@ -255,8 +283,39 @@ def run_multi_agent_workflow(
         else None
     )
 
+    saved_id: str | None = None
+    saved_conv_id: str | None = None
+    if active_repo is not None and (
+        (payload.save_to_history and result.research_report is not None)
+        or payload.conversation_id is not None
+    ):
+        assistant_msg: str | None = None
+        if payload.conversation_id is not None:
+            if result.final_output is not None:
+                assistant_msg = result.final_output.markdown
+            elif result.error:
+                assistant_msg = f"Workflow ended with status '{result.execution_status}': {result.error}"
+            else:
+                assistant_msg = f"Workflow finished with status '{result.execution_status}'."
+
+        try:
+            saved_id, _created, saved_conv_id = active_repo.persist_interaction(  # type: ignore[union-attr]
+                report=result.research_report,
+                save_report=payload.save_to_history,
+                conversation_id=payload.conversation_id,
+                user_question=result.question,
+                assistant_content=assistant_msg,
+            )
+        except Exception as exc:
+            map_db_exception(exc)
+
     research_resp = (
-        build_research_response(result.research_report)
+        build_research_response(
+            result.research_report,
+            research_id=saved_id,
+            saved_to_history=bool(saved_id),
+            conversation_id=saved_conv_id,
+        )
         if result.research_report is not None
         else None
     )
@@ -377,4 +436,7 @@ def run_multi_agent_workflow(
         error=result.error,
         error_stage=result.error_stage,
         error_code=result.error_code,
+        research_id=saved_id,
+        saved_to_history=bool(saved_id),
+        conversation_id=saved_conv_id,
     )

@@ -6,6 +6,7 @@ libraries—without extra dependencies or risking key exposure in logs/repr().
 """
 
 import os
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 15.0
 DEFAULT_WEB_SEARCH_DEPTH = "basic"
 VALID_WEB_SEARCH_DEPTHS: tuple[str, ...] = ("basic", "advanced")
 
+DEFAULT_DATABASE_URL = "sqlite:///./ai_agent_team.db"
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ROOT_DIR = _BACKEND_DIR.parent
@@ -151,6 +153,39 @@ def _parse_choice_setting(
     return normalized
 
 
+def _validate_database_url(raw_url: str | None) -> str:
+    """Validate DATABASE_URL syntax without revealing database credentials."""
+    if raw_url is None or not raw_url.strip():
+        return DEFAULT_DATABASE_URL
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ConfigurationError("DATABASE_URL cannot contain whitespace or control characters.")
+    if "://" not in cleaned:
+        raise ConfigurationError(
+            "DATABASE_URL must be a valid SQLAlchemy URL (for example, sqlite:///./ai_agent_team.db)."
+        )
+    parsed = urllib.parse.urlparse(cleaned)
+    if not parsed.scheme or not parsed.scheme.replace("+", "").replace("_", "").isalnum():
+        raise ConfigurationError("DATABASE_URL has an invalid database scheme.")
+    if cleaned.startswith("sqlite:"):
+        _resolve_sqlite_url(cleaned)
+        if cleaned in ("sqlite://", "sqlite:///", "sqlite:////"):
+            raise ConfigurationError("SQLite DATABASE_URL must include a database file path or ':memory:'.")
+    return cleaned
+
+
+def _resolve_sqlite_url(database_url: str) -> str:
+    """Resolve relative SQLite paths cleanly against the backend directory."""
+    if database_url == "sqlite:///:memory:":
+        return database_url
+    if database_url.startswith("sqlite:///./"):
+        relative_part = database_url[len("sqlite:///./") :]
+        if not relative_part.strip():
+            raise ConfigurationError("Relative SQLite DATABASE_URL must include a filename.")
+        resolved = (_BACKEND_DIR / relative_part).resolve()
+        return f"sqlite:///{resolved.as_posix()}"
+    return database_url
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -168,6 +203,7 @@ class Settings:
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
     web_search_depth: str = DEFAULT_WEB_SEARCH_DEPTH
+    database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.gemini_model, str) or not self.gemini_model.strip():
@@ -193,6 +229,7 @@ class Settings:
         if self.web_search_depth not in VALID_WEB_SEARCH_DEPTHS:
             allowed = ", ".join(VALID_WEB_SEARCH_DEPTHS)
             raise ConfigurationError(f"WEB_SEARCH_DEPTH must be one of: {allowed}.")
+        _validate_database_url(self.database_url)
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -218,6 +255,17 @@ class Settings:
     def timeout_ms(self) -> int:
         """Return the configured timeout converted to milliseconds for Google Gen AI HttpOptions."""
         return int(round(self.gemini_timeout_seconds * 1000))
+
+    @property
+    def resolved_database_url(self) -> str:
+        """Return the SQLAlchemy URL with relative SQLite paths resolved against backend/."""
+        return _resolve_sqlite_url(self.database_url)
+
+    @property
+    def database_backend(self) -> str:
+        """Return a safe backend name without revealing paths or credentials."""
+        scheme = urllib.parse.urlparse(self.database_url).scheme.lower()
+        return scheme.split("+", 1)[0] or "unknown"
 
 
 def _resolve_setting_value(name: str, file_values: dict[str, str]) -> str | None:
@@ -299,6 +347,7 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
         DEFAULT_WEB_SEARCH_DEPTH,
         VALID_WEB_SEARCH_DEPTHS,
     )
+    database_url = _validate_database_url(_resolve_setting_value("DATABASE_URL", file_values))
 
     return Settings(
         gemini_api_key=_normalize_api_key(raw_api_key),
@@ -313,4 +362,5 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
         web_search_max_results=web_search_max_results,
         web_search_timeout_seconds=web_search_timeout_seconds,
         web_search_depth=web_search_depth,
+        database_url=database_url,
     )

@@ -19,6 +19,9 @@ env/
 
 # Local databases and vector stores (upcoming phases)
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 chroma_db/

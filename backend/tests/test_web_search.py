@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from app.agents import (  # noqa: E402
 from app.api.research import get_research_agent  # noqa: E402
 from app.api.workflow import get_orchestrator  # noqa: E402
 from app.core.config import Settings  # noqa: E402
+from app.db import reset_database_cache  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.gemini_client import GeminiResearchProvider  # noqa: E402
 from app.services.web_search import (  # noqa: E402
@@ -516,10 +518,18 @@ class TestWebSearchAPIEndpoints(unittest.TestCase):
     """Verify /research and /workflow API responses and HTTP error mappings with web search."""
 
     def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        db_path = Path(self._tmpdir.name) / "web_search_test.db"
+        self._env_patch = patch.dict(os.environ, {"DATABASE_URL": f"sqlite:///{db_path.as_posix()}"})
+        self._env_patch.start()
+        reset_database_cache()
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
         app.dependency_overrides.clear()
+        reset_database_cache()
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
 
     def test_research_endpoint_returns_sources_when_web_search_enabled(self) -> None:
         fake_client = _FakeGenAIClient(output_text=_valid_gemini_json())
