@@ -3,6 +3,7 @@
 from app.agents.base import (
     BasePlanner,
     BaseResearchProvider,
+    BaseReviewerProvider,
     BaseSpecialistAgent,
     BaseWriterProvider,
 )
@@ -11,6 +12,7 @@ from app.agents.models import (
     AgentRole,
     InvalidQuestionError,
     InvalidReportError,
+    InvalidReviewInputError,
     InvalidWritingStyleError,
     MissingAPIKeyError,
     ModelUnavailableError,
@@ -18,6 +20,12 @@ from app.agents.models import (
     ResearchGenerationError,
     ResearchReport,
     ResearchSection,
+    ReviewCategory,
+    ReviewerAgentError,
+    ReviewGenerationError,
+    ReviewIssue,
+    ReviewReport,
+    ReviewSuggestion,
     StudyNotes,
     StudySection,
     TeamManagerError,
@@ -28,6 +36,7 @@ from app.agents.models import (
     WritingStyle,
 )
 from app.agents.research_agent import ResearchAgent
+from app.agents.reviewer_agent import LocalReviewerProvider, ReviewerAgent
 from app.agents.team_manager import RuleBasedPlanner, TeamManagerAgent
 from app.agents.writer_agent import LocalWriterProvider, WriterAgent
 
@@ -36,11 +45,14 @@ __all__ = [
     "AgentRole",
     "BasePlanner",
     "BaseResearchProvider",
+    "BaseReviewerProvider",
     "BaseSpecialistAgent",
     "BaseWriterProvider",
     "InvalidQuestionError",
     "InvalidReportError",
+    "InvalidReviewInputError",
     "InvalidWritingStyleError",
+    "LocalReviewerProvider",
     "LocalWriterProvider",
     "MissingAPIKeyError",
     "ModelUnavailableError",
@@ -49,6 +61,13 @@ __all__ = [
     "ResearchGenerationError",
     "ResearchReport",
     "ResearchSection",
+    "ReviewCategory",
+    "ReviewerAgent",
+    "ReviewerAgentError",
+    "ReviewGenerationError",
+    "ReviewIssue",
+    "ReviewReport",
+    "ReviewSuggestion",
     "RuleBasedPlanner",
     "StudyNotes",
     "StudySection",

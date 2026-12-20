@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 4 — Modular Writer Agent (Markdown Study Notes)**
-> The backend now includes a modular **Writer Agent** (`WriterAgent`) that transforms structured `ResearchReport` data into clear **summary** or **detailed** Markdown study notes and follows the `BaseSpecialistAgent` contract, alongside the Day 1–3 FastAPI endpoints (`/health`, `/plan`, `/research`).
+> **Current Stage: Day 5 — Modular Reviewer Agent (Quality Evaluation & Feedback)**
+> The backend now includes a deterministic **Reviewer Agent** (`ReviewerAgent`) that evaluates both `ResearchReport` and `StudyNotes` across **Clarity, Completeness, Relevance, Repetition, and Organization**, outputs a `0–100` score with strengths, weaknesses, and actionable suggestions, and integrates cleanly with the Team Manager, Research, and Writer agents alongside existing endpoints (`/health`, `/plan`, `/research`).
 
 ## Planned Tech Stack
 
@@ -36,11 +36,12 @@ AI-Agent-Team2/
 │   │   │   └── research.py         # POST /research endpoint (Research Agent)
 │   │   └── agents/
 │   │       ├── __init__.py
-│   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseWriterProvider, BaseSpecialistAgent
+│   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseWriterProvider, BaseReviewerProvider, BaseSpecialistAgent
 │   │       ├── models.py           # Data models, shared validation, custom exceptions
 │   │       ├── team_manager.py     # RuleBasedPlanner and TeamManagerAgent
 │   │       ├── research_agent.py   # Modular ResearchAgent producing structured reports
-│   │       └── writer_agent.py     # Modular WriterAgent generating Markdown study notes
+│   │       ├── writer_agent.py     # Modular WriterAgent generating Markdown study notes
+│   │       └── reviewer_agent.py   # Modular ReviewerAgent scoring quality & suggesting edits
 │   ├── tests/
 │   │   ├── __init__.py
 │   │   ├── test_config.py          # Environment & secret-safety unit tests
@@ -48,7 +49,8 @@ AI-Agent-Team2/
 │   │   ├── test_plan_api.py        # Integration tests for /health and /plan
 │   │   ├── test_research_agent.py  # Mocked Gemini & ResearchAgent unit tests
 │   │   ├── test_research_api.py    # Integration tests for /research, /plan, and /health
-│   │   └── test_writer_agent.py    # Mocked WriterAgent unit tests (summary & detailed)
+│   │   ├── test_writer_agent.py    # Mocked WriterAgent unit tests (summary & detailed)
+│   │   └── test_reviewer_agent.py  # Sample & mocked ReviewerAgent unit tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -162,6 +164,31 @@ from app.agents import WriterAgent, WritingStyle
 writer = WriterAgent()
 notes = writer.write_notes(research_report, style=WritingStyle.SUMMARY)
 print(notes.to_markdown())
+```
+
+## Reviewer Agent (Day 5)
+
+`ReviewerAgent` (in `backend/app/agents/reviewer_agent.py`) evaluates both `ResearchReport` and `StudyNotes` objects using a deterministic `LocalReviewerProvider` (no API key required), with a `BaseReviewerProvider` protocol ready for future AI-powered review backends.
+
+- **Five Quality Categories (`0–20` each, `0–100` total):**
+  - `clarity` — readability, concise bullet phrasing, and avoiding vague filler words.
+  - `completeness` — title, overview, multi-section depth, bullet density, and conclusion.
+  - `relevance` — keyword alignment with the original user question.
+  - `repetition` — detecting duplicate headings, overlapping bullet points, and repeated conclusions.
+  - `organization` — descriptive non-generic headings, balanced section sizes, and clear flow.
+- **Honest Verification Notice:** `LocalReviewerProvider` checks structure and writing quality only (`factual_accuracy_verified=False`) and explicitly reports that factual accuracy has not been checked against external sources.
+
+```python
+from app.agents import ReviewerAgent, WriterAgent, WritingStyle
+
+writer = WriterAgent()
+reviewer = ReviewerAgent()
+
+notes = writer.write_notes(research_report, style=WritingStyle.DETAILED)
+review = reviewer.review(notes)
+
+print(f"Score: {review.quality_score}/100")
+print(review.to_markdown())
 ```
 
 ## Running Tests

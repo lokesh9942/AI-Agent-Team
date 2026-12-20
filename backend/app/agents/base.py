@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 from app.agents.models import (
     AgentRole,
     ResearchReport,
+    ReviewReport,
     StudyNotes,
     TeamPlan,
     WritingStyle,
@@ -45,6 +46,19 @@ class BaseWriterProvider(Protocol):
         instructions: str = "",
     ) -> StudyNotes:
         """Turn a validated ResearchReport into structured StudyNotes."""
+        ...
+
+
+@runtime_checkable
+class BaseReviewerProvider(Protocol):
+    """Contract for reviewing a ResearchReport or StudyNotes object."""
+
+    def generate_review(
+        self,
+        target: ResearchReport | StudyNotes,
+        focus: str = "",
+    ) -> ReviewReport:
+        """Evaluate a ResearchReport or StudyNotes and return a ReviewReport."""
         ...
 
 

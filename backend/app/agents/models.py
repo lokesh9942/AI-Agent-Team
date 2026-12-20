@@ -66,6 +66,28 @@ class WritingGenerationError(WriterAgentError):
     """Raised when generating or formatting study notes fails unexpectedly."""
 
 
+class ReviewCategory(str, Enum):
+    """Dimensions evaluated by the Reviewer Agent."""
+
+    CLARITY = "clarity"
+    COMPLETENESS = "completeness"
+    RELEVANCE = "relevance"
+    REPETITION = "repetition"
+    ORGANIZATION = "organization"
+
+
+class ReviewerAgentError(Exception):
+    """Base exception for errors raised by the Reviewer Agent."""
+
+
+class InvalidReviewInputError(ReviewerAgentError):
+    """Raised when the content supplied for review is missing or invalid."""
+
+
+class ReviewGenerationError(ReviewerAgentError):
+    """Raised when generating or validating a ReviewReport fails."""
+
+
 def validate_question_text(question: str, max_length: int = MAX_QUESTION_LENGTH) -> str:
     """Validate and normalize a user's research or study question."""
     if not isinstance(question, str):
@@ -174,3 +196,93 @@ class StudyNotes:
     def to_markdown(self) -> str:
         """Return the formatted Markdown study notes."""
         return self.markdown
+
+
+DEFAULT_VERIFICATION_DISCLAIMER = (
+    "Factual accuracy has not been verified against external reliable sources; "
+    "this review evaluates clarity, completeness, relevance, repetition, and organization only."
+)
+
+
+@dataclass(frozen=True)
+class ReviewIssue:
+    """One specific weakness or defect identified during review."""
+
+    category: ReviewCategory
+    severity: str
+    message: str
+    location: str = ""
+
+
+@dataclass(frozen=True)
+class ReviewSuggestion:
+    """One actionable improvement recommended by the Reviewer Agent."""
+
+    category: ReviewCategory
+    action: str
+    priority: str = "medium"
+
+
+@dataclass(frozen=True)
+class ReviewReport:
+    """Structured quality assessment produced by the Reviewer Agent."""
+
+    target_type: str
+    title: str
+    question: str
+    quality_score: int
+    category_scores: dict[ReviewCategory, int]
+    strengths: list[str]
+    weaknesses: list[str]
+    issues: list[ReviewIssue]
+    suggestions: list[ReviewSuggestion]
+    factual_accuracy_verified: bool = False
+    verification_disclaimer: str = DEFAULT_VERIFICATION_DISCLAIMER
+    mode: str = "local_deterministic"
+
+    def to_markdown(self) -> str:
+        """Render the review report as clean, readable Markdown."""
+        lines: list[str] = [
+            f"# Review Report: {self.title}",
+            "",
+            f"> **Reviewed Target:** {self.target_type} | **Quality Score:** {self.quality_score}/100",
+            f"> **Verification Notice:** {self.verification_disclaimer}",
+            "",
+            "## Category Scores",
+        ]
+        for category in ReviewCategory:
+            score = self.category_scores.get(category, 0)
+            lines.append(f"- **{category.value.title()}:** {score}/20")
+
+        lines.extend(["", "## Strengths"])
+        if self.strengths:
+            lines.extend(f"- {item}" for item in self.strengths)
+        else:
+            lines.append("- No notable strengths identified.")
+
+        lines.extend(["", "## Weaknesses"])
+        if self.weaknesses:
+            lines.extend(f"- {item}" for item in self.weaknesses)
+        else:
+            lines.append("- No major structural weaknesses identified.")
+
+        lines.extend(["", "## Issues"])
+        if self.issues:
+            for issue in self.issues:
+                loc = f" ({issue.location})" if issue.location else ""
+                lines.append(
+                    f"- **[{issue.severity.upper()}] {issue.category.value.title()}{loc}:** {issue.message}"
+                )
+        else:
+            lines.append("- No issues flagged.")
+
+        lines.extend(["", "## Improvement Suggestions"])
+        if self.suggestions:
+            for suggestion in self.suggestions:
+                lines.append(
+                    f"- **[{suggestion.priority.upper()}] {suggestion.category.value.title()}:** {suggestion.action}"
+                )
+        else:
+            lines.append("- No further structural improvements needed.")
+
+        return "\n".join(lines)
