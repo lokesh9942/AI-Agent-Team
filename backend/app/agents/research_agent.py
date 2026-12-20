@@ -71,12 +71,29 @@ class ResearchAgent:
 
         if not isinstance(report, ResearchReport):
             raise ResearchGenerationError("Research provider returned an invalid report type.")
-        if not report.title.strip() or not report.sections or not report.conclusion.strip():
-            raise ResearchGenerationError("Research report is missing a title, sections, or conclusion.")
-        if any(not section.heading.strip() or not section.key_points for section in report.sections):
+        if (
+            not report.title.strip()
+            or not report.request_summary.strip()
+            or not report.sections
+            or not report.conclusion.strip()
+        ):
             raise ResearchGenerationError(
-                "Each research section must include a heading and at least one key point."
+                "Research report is missing a title, request summary, sections, or conclusion."
             )
+
+        seen_headings: set[str] = set()
+        for section in report.sections:
+            heading = section.heading.strip()
+            if not heading or not any(p.strip() for p in section.key_points):
+                raise ResearchGenerationError(
+                    "Each research section must include a heading and at least one non-empty key point."
+                )
+            lowered_h = heading.lower()
+            if lowered_h in seen_headings:
+                raise ResearchGenerationError(
+                    f"Research report contains duplicate section heading '{heading}'."
+                )
+            seen_headings.add(lowered_h)
 
         return report
 

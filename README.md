@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 7 — Intelligent Workflow Automation (Dynamic Selection & Progress Tracking)**
-> `TeamManagerAgent` now classifies requests into task types (`fact_lookup`, `study_writing`, `guided_study`, `comprehensive_study`) and dynamically selects only the required specialists across 4 workflow types (`research_only`, `research_and_writing`, `research_writing_review`, `full_multi_agent`), with progress tracking, `not_selected` stage statuses, and configurable error recovery.
+> **Current Stage: Day 8 — Hardened Gemini AI Integration & Response Quality**
+> Improved `GeminiResearchProvider` and `Settings` with clearer academic prompts, configurable model parameters (`GEMINI_MODEL`, `GEMINI_MAX_OUTPUT_TOKENS`, `GEMINI_THINKING_LEVEL`), safe timeouts (`GEMINI_TIMEOUT_SECONDS`), exponential-backoff retries on transient errors (`GEMINI_MAX_RETRIES`), secret redaction, and stricter structured JSON validation.
 
 ## Planned Tech Stack
 
@@ -55,7 +55,8 @@ AI-Agent-Team2/
 │   │   ├── test_reviewer_agent.py  # Sample & mocked ReviewerAgent unit tests
 │   │   ├── test_orchestrator.py        # Mocked MultiAgentOrchestrator pipeline & loop tests
 │   │   ├── test_workflow_api.py        # Integration tests for /workflow and existing endpoints
-│   │   └── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
+│   │   ├── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
+│   │   └── test_gemini_integration.py  # Day 8 mocked Gemini retries, timeouts, and validation tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -83,8 +84,24 @@ pip install -r requirements.txt
    ```dotenv
    GEMINI_API_KEY=your_actual_key_here
    GEMINI_MODEL=gemini-4-hydrogen
+   GEMINI_TIMEOUT_SECONDS=30.0
+   GEMINI_MAX_RETRIES=2
+   GEMINI_RETRY_DELAY_SECONDS=0.5
+   GEMINI_MAX_OUTPUT_TOKENS=2048
+   GEMINI_THINKING_LEVEL=medium
    ```
 3. Never commit `.env` to Git—`.gitignore` already blocks `.env` and `.env.*`.
+
+#### Configurable Gemini Settings (Day 8)
+
+| Variable | Default | Allowed Range / Values | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Non-empty Gemini model name | Model used by `ResearchAgent` |
+| `GEMINI_TIMEOUT_SECONDS` | `30.0` | `1.0` – `300.0` | Request timeout (also passed in ms to SDK `HttpOptions`) |
+| `GEMINI_MAX_RETRIES` | `2` | `0` – `5` | Automatic retries for transient `429`/`5xx`/timeout errors |
+| `GEMINI_RETRY_DELAY_SECONDS` | `0.5` | `0.0` – `10.0` | Base delay for exponential retry backoff (`delay * 2^attempt`) |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `2048` | `256` – `16384` | Token limit for model thinking + JSON output |
+| `GEMINI_THINKING_LEVEL` | `medium` | `minimal`, `low`, `medium`, `high`, `xhigh` | Reasoning effort for Interactions API |
 
 > **Without an API key:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. Calling `POST /research` without a valid key returns `HTTP 503` with setup instructions instead of generating fake research.
 

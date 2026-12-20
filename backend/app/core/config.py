@@ -10,6 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_TIMEOUT_SECONDS = 30.0
+DEFAULT_GEMINI_MAX_RETRIES = 2
+DEFAULT_GEMINI_RETRY_DELAY_SECONDS = 0.5
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 2048
+DEFAULT_GEMINI_THINKING_LEVEL = "medium"
+
+VALID_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ROOT_DIR = _BACKEND_DIR.parent
@@ -22,6 +29,10 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
         "replace_me",
     }
 )
+
+
+class ConfigurationError(ValueError):
+    """Raised when an application configuration value is invalid."""
 
 
 def _strip_matching_quotes(value: str) -> str:
@@ -64,12 +75,83 @@ def _normalize_api_key(raw_key: str | None) -> str | None:
     return cleaned
 
 
+def _parse_int_setting(
+    name: str,
+    raw_value: str | None,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    """Parse and range-check an integer configuration value."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        parsed = int(raw_value.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer between {min_value} and {max_value}.") from exc
+    if parsed < min_value or parsed > max_value:
+        raise ConfigurationError(f"{name} must be between {min_value} and {max_value}.")
+    return parsed
+
+
+def _parse_float_setting(
+    name: str,
+    raw_value: str | None,
+    default: float,
+    *,
+    min_value: float,
+    max_value: float,
+) -> float:
+    """Parse and range-check a floating-point configuration value."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        parsed = float(raw_value.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a number between {min_value} and {max_value}.") from exc
+    if parsed < min_value or parsed > max_value:
+        raise ConfigurationError(f"{name} must be between {min_value} and {max_value}.")
+    return parsed
+
+
+def _parse_thinking_level(raw_value: str | None) -> str:
+    """Validate GEMINI_THINKING_LEVEL against supported Gemini Interactions API values."""
+    if raw_value is None or not raw_value.strip():
+        return DEFAULT_GEMINI_THINKING_LEVEL
+    normalized = raw_value.strip().lower()
+    if normalized not in VALID_THINKING_LEVELS:
+        allowed = ", ".join(VALID_THINKING_LEVELS)
+        raise ConfigurationError(f"GEMINI_THINKING_LEVEL must be one of: {allowed}.")
+    return normalized
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings with secret-safe representation."""
 
     gemini_api_key: str | None = field(default=None, repr=False)
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_timeout_seconds: float = DEFAULT_GEMINI_TIMEOUT_SECONDS
+    gemini_max_retries: int = DEFAULT_GEMINI_MAX_RETRIES
+    gemini_retry_delay_seconds: float = DEFAULT_GEMINI_RETRY_DELAY_SECONDS
+    gemini_max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS
+    gemini_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gemini_model, str) or not self.gemini_model.strip():
+            raise ConfigurationError("GEMINI_MODEL must be a non-empty model name.")
+        if not (1.0 <= self.gemini_timeout_seconds <= 300.0):
+            raise ConfigurationError("GEMINI_TIMEOUT_SECONDS must be between 1.0 and 300.0.")
+        if isinstance(self.gemini_max_retries, bool) or not (0 <= self.gemini_max_retries <= 5):
+            raise ConfigurationError("GEMINI_MAX_RETRIES must be between 0 and 5.")
+        if not (0.0 <= self.gemini_retry_delay_seconds <= 10.0):
+            raise ConfigurationError("GEMINI_RETRY_DELAY_SECONDS must be between 0.0 and 10.0.")
+        if isinstance(self.gemini_max_output_tokens, bool) or not (256 <= self.gemini_max_output_tokens <= 16384):
+            raise ConfigurationError("GEMINI_MAX_OUTPUT_TOKENS must be between 256 and 16384.")
+        if self.gemini_thinking_level not in VALID_THINKING_LEVELS:
+            allowed = ", ".join(VALID_THINKING_LEVELS)
+            raise ConfigurationError(f"GEMINI_THINKING_LEVEL must be one of: {allowed}.")
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -81,6 +163,19 @@ class Settings:
         """Return a safe status string that never reveals the actual key."""
         return "configured" if self.has_gemini_api_key else "not_configured"
 
+    @property
+    def timeout_ms(self) -> int:
+        """Return the configured timeout converted to milliseconds for Google Gen AI HttpOptions."""
+        return int(round(self.gemini_timeout_seconds * 1000))
+
+
+def _resolve_setting_value(name: str, file_values: dict[str, str]) -> str | None:
+    """Resolve an environment setting preferring OS env over .env file values."""
+    env_val = os.environ.get(name)
+    if env_val is not None:
+        return env_val
+    return file_values.get(name)
+
 
 def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
     """Load application settings from environment variables and optional .env files."""
@@ -91,14 +186,48 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
     for path in reversed(paths_to_read):
         file_values.update(_parse_env_file(path))
 
-    raw_api_key = os.environ.get("GEMINI_API_KEY")
-    if raw_api_key is None:
-        raw_api_key = file_values.get("GEMINI_API_KEY")
-
-    raw_model = os.environ.get("GEMINI_MODEL") or file_values.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+    raw_api_key = _resolve_setting_value("GEMINI_API_KEY", file_values)
+    raw_model = _resolve_setting_value("GEMINI_MODEL", file_values) or DEFAULT_GEMINI_MODEL
     clean_model = raw_model.strip() or DEFAULT_GEMINI_MODEL
+
+    timeout_seconds = _parse_float_setting(
+        "GEMINI_TIMEOUT_SECONDS",
+        _resolve_setting_value("GEMINI_TIMEOUT_SECONDS", file_values),
+        DEFAULT_GEMINI_TIMEOUT_SECONDS,
+        min_value=1.0,
+        max_value=300.0,
+    )
+    max_retries = _parse_int_setting(
+        "GEMINI_MAX_RETRIES",
+        _resolve_setting_value("GEMINI_MAX_RETRIES", file_values),
+        DEFAULT_GEMINI_MAX_RETRIES,
+        min_value=0,
+        max_value=5,
+    )
+    retry_delay_seconds = _parse_float_setting(
+        "GEMINI_RETRY_DELAY_SECONDS",
+        _resolve_setting_value("GEMINI_RETRY_DELAY_SECONDS", file_values),
+        DEFAULT_GEMINI_RETRY_DELAY_SECONDS,
+        min_value=0.0,
+        max_value=10.0,
+    )
+    max_output_tokens = _parse_int_setting(
+        "GEMINI_MAX_OUTPUT_TOKENS",
+        _resolve_setting_value("GEMINI_MAX_OUTPUT_TOKENS", file_values),
+        DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+        min_value=256,
+        max_value=16384,
+    )
+    thinking_level = _parse_thinking_level(
+        _resolve_setting_value("GEMINI_THINKING_LEVEL", file_values)
+    )
 
     return Settings(
         gemini_api_key=_normalize_api_key(raw_api_key),
         gemini_model=clean_model,
+        gemini_timeout_seconds=timeout_seconds,
+        gemini_max_retries=max_retries,
+        gemini_retry_delay_seconds=retry_delay_seconds,
+        gemini_max_output_tokens=max_output_tokens,
+        gemini_thinking_level=thinking_level,
     )

@@ -11,7 +11,17 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.core.config import DEFAULT_GEMINI_MODEL, Settings, get_settings  # noqa: E402
+from app.core.config import (  # noqa: E402
+    DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+    DEFAULT_GEMINI_MAX_RETRIES,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_RETRY_DELAY_SECONDS,
+    DEFAULT_GEMINI_THINKING_LEVEL,
+    DEFAULT_GEMINI_TIMEOUT_SECONDS,
+    ConfigurationError,
+    Settings,
+    get_settings,
+)
 
 
 class TestConfig(unittest.TestCase):
@@ -69,6 +79,50 @@ class TestConfig(unittest.TestCase):
         settings = Settings(gemini_api_key=secret, gemini_model="gemini-4-hydrogen")
         self.assertNotIn(secret, repr(settings))
         self.assertNotIn(secret, settings.api_key_status)
+
+    def test_loads_timeout_retry_and_generation_settings_from_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                "GEMINI_TIMEOUT_SECONDS=45.5\n"
+                "GEMINI_MAX_RETRIES=3\n"
+                "GEMINI_RETRY_DELAY_SECONDS=1.25\n"
+                "GEMINI_MAX_OUTPUT_TOKENS=4096\n"
+                "GEMINI_THINKING_LEVEL=HIGH\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = get_settings(env_paths=(env_path,))
+
+        self.assertEqual(settings.gemini_timeout_seconds, 45.5)
+        self.assertEqual(settings.timeout_ms, 45500)
+        self.assertEqual(settings.gemini_max_retries, 3)
+        self.assertEqual(settings.gemini_retry_delay_seconds, 1.25)
+        self.assertEqual(settings.gemini_max_output_tokens, 4096)
+        self.assertEqual(settings.gemini_thinking_level, "high")
+
+    def test_uses_sensible_defaults_and_rejects_invalid_numeric_or_thinking_settings(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = get_settings(env_paths=())
+        self.assertEqual(defaults.gemini_timeout_seconds, DEFAULT_GEMINI_TIMEOUT_SECONDS)
+        self.assertEqual(defaults.gemini_max_retries, DEFAULT_GEMINI_MAX_RETRIES)
+        self.assertEqual(defaults.gemini_retry_delay_seconds, DEFAULT_GEMINI_RETRY_DELAY_SECONDS)
+        self.assertEqual(defaults.gemini_max_output_tokens, DEFAULT_GEMINI_MAX_OUTPUT_TOKENS)
+        self.assertEqual(defaults.gemini_thinking_level, DEFAULT_GEMINI_THINKING_LEVEL)
+
+        bad_cases = [
+            {"GEMINI_TIMEOUT_SECONDS": "-5"},
+            {"GEMINI_MAX_RETRIES": "99"},
+            {"GEMINI_MAX_RETRIES": "not-an-int"},
+            {"GEMINI_RETRY_DELAY_SECONDS": "25"},
+            {"GEMINI_MAX_OUTPUT_TOKENS": "50"},
+            {"GEMINI_THINKING_LEVEL": "ultra_mega"},
+        ]
+        for bad_env in bad_cases:
+            with self.subTest(bad_env=bad_env):
+                with patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaises(ConfigurationError):
+                        get_settings(env_paths=())
 
 
 if __name__ == "__main__":

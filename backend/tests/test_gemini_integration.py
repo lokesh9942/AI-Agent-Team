@@ -1,0 +1,313 @@
+"""Day 8 unit tests for Gemini AI quality, timeouts, retries, errors, and validation."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from google.genai import errors as genai_errors  # noqa: E402
+
+from app.agents import (  # noqa: E402
+    ModelUnavailableError,
+    ResearchAgent,
+    ResearchGenerationError,
+    ResearchReport,
+    ResearchSection,
+)
+from app.core.config import Settings  # noqa: E402
+from app.services.gemini_client import GeminiResearchProvider  # noqa: E402
+
+
+def _valid_json_str(**overrides: Any) -> str:
+    payload: dict[str, Any] = {
+        "title": "How Neural Networks Learn",
+        "request_summary": "Explains how artificial neural networks adjust weights from training data.",
+        "sections": [
+            {
+                "heading": "Forward Propagation",
+                "key_points": [
+                    "Input values pass through weighted connections across hidden layers.",
+                    "Activation functions introduce non-linearity so the network learns complex patterns.",
+                ],
+            },
+            {
+                "heading": "Backpropagation and Optimization",
+                "key_points": [
+                    "Loss functions measure how far predictions are from ground-truth labels.",
+                    "Gradient descent updates weights step by step to reduce prediction error.",
+                ],
+            },
+        ],
+        "conclusion": "Iterative forward passes and gradient-based weight updates enable neural networks to learn.",
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+class _SequenceModelsAPI:
+    def __init__(self, outcomes: list[Any]) -> None:
+        self._outcomes = list(outcomes)
+        self.calls = 0
+
+    def get(self, *, model: str, config: Any = None) -> Any:
+        self.calls += 1
+        outcome = self._outcomes.pop(0) if self._outcomes else SimpleNamespace(name=f"models/{model}")
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _SequenceInteractionsAPI:
+    def __init__(self, outcomes: list[Any]) -> None:
+        self._outcomes = list(outcomes)
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _SequenceClient:
+    def __init__(self, model_outcomes: list[Any], interaction_outcomes: list[Any]) -> None:
+        self.models = _SequenceModelsAPI(model_outcomes)
+        self.interactions = _SequenceInteractionsAPI(interaction_outcomes)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeProviderReturning:
+    def __init__(self, report: ResearchReport) -> None:
+        self._report = report
+
+    def generate_research(self, question: str, context: str = "") -> ResearchReport:
+        return self._report
+
+
+class TestGeminiDay8Integration(unittest.TestCase):
+    """Verify retries, timeouts, error mapping, secret protection, and strict validation."""
+
+    def test_passes_generation_config_timeout_and_http_options(self) -> None:
+        captured_http_options: list[Any] = []
+        fake_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[SimpleNamespace(status="completed", output_text=_valid_json_str())],
+        )
+
+        def fake_genai_client(*, api_key: str, http_options: Any = None) -> Any:
+            captured_http_options.append(http_options)
+            return fake_client
+
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-4-hydrogen",
+            gemini_timeout_seconds=25.0,
+            gemini_max_output_tokens=3072,
+            gemini_thinking_level="high",
+        )
+        provider = GeminiResearchProvider(settings=settings)
+        with patch("app.services.gemini_client.genai.Client", side_effect=fake_genai_client):
+            report = ResearchAgent(provider=provider).research("How do neural networks learn?")
+
+        self.assertEqual(captured_http_options, [{"timeout": 25000}])
+        kwargs = fake_client.interactions.calls[0]
+        self.assertEqual(kwargs["timeout"], 25.0)
+        self.assertEqual(
+            kwargs["generation_config"],
+            {"max_output_tokens": 3072, "thinking_level": "high"},
+        )
+        self.assertIn("Do not invent fake citations", kwargs["system_instruction"])
+        self.assertEqual(report.title, "How Neural Networks Learn")
+        self.assertTrue(fake_client.closed)
+
+    def test_retries_transient_503_and_timeout_errors_with_backoff(self) -> None:
+        sleep_calls: list[float] = []
+        transient_503 = genai_errors.APIError(503, {"error": {"message": "Temporarily unavailable"}}, None)
+        fake_client = _SequenceClient(
+            model_outcomes=[transient_503, SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[
+                TimeoutError("Read timed out"),
+                SimpleNamespace(status="completed", output_text=_valid_json_str()),
+            ],
+        )
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_max_retries=2,
+            gemini_retry_delay_seconds=0.5,
+        )
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: fake_client,
+            sleep_fn=sleep_calls.append,
+        )
+
+        report = ResearchAgent(provider=provider).research("How do neural networks learn?")
+        self.assertEqual(fake_client.models.calls, 2)
+        self.assertEqual(len(fake_client.interactions.calls), 2)
+        self.assertEqual(sleep_calls, [0.5, 0.5])
+        self.assertEqual(report.title, "How Neural Networks Learn")
+
+    def test_does_not_retry_auth_401_or_model_404_errors(self) -> None:
+        sleep_calls: list[float] = []
+        secret_key = "AIzaSyFakeSecretValue123456"
+
+        err_401 = genai_errors.APIError(
+            401,
+            {"error": {"message": f"Invalid key {secret_key} in request?key={secret_key}"}},
+            None,
+        )
+        auth_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[err_401],
+        )
+        settings = Settings(gemini_api_key=secret_key, gemini_max_retries=3)
+        provider_auth = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: auth_client,
+            sleep_fn=sleep_calls.append,
+        )
+        with self.assertRaises(ResearchGenerationError) as auth_ctx:
+            ResearchAgent(provider=provider_auth).research("What is gradient descent?")
+        self.assertEqual(len(auth_client.interactions.calls), 1)
+        self.assertEqual(sleep_calls, [])
+        self.assertNotIn(secret_key, str(auth_ctx.exception))
+        self.assertIn("authentication failed", str(auth_ctx.exception).lower())
+
+        err_404 = genai_errors.APIError(404, {"error": {"message": "Not found"}}, None)
+        missing_model_client = _SequenceClient(model_outcomes=[err_404], interaction_outcomes=[])
+        provider_404 = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: missing_model_client,
+            sleep_fn=sleep_calls.append,
+        )
+        with self.assertRaises(ModelUnavailableError):
+            ResearchAgent(provider=provider_404).research("What is gradient descent?")
+        self.assertEqual(missing_model_client.models.calls, 1)
+        self.assertEqual(sleep_calls, [])
+
+    def test_maps_exhausted_timeouts_rate_limits_and_server_errors_cleanly(self) -> None:
+        sleep_calls: list[float] = []
+        settings = Settings(
+            gemini_api_key="AIzaSyFakeSecretValue999999",
+            gemini_timeout_seconds=12.0,
+            gemini_max_retries=2,
+            gemini_retry_delay_seconds=0.25,
+        )
+
+        # Exhausted timeouts
+        timeout_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[TimeoutError("t1"), TimeoutError("t2"), TimeoutError("t3")],
+        )
+        provider_timeout = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: timeout_client,
+            sleep_fn=sleep_calls.append,
+        )
+        with self.assertRaises(ResearchGenerationError) as timeout_ctx:
+            ResearchAgent(provider=provider_timeout).research("Explain backpropagation")
+        self.assertEqual(len(timeout_client.interactions.calls), 3)
+        self.assertEqual(sleep_calls, [0.25, 0.5])
+        self.assertIn("timed out after 12s", str(timeout_ctx.exception).lower())
+
+        # Exhausted 429 rate limits
+        err_429 = genai_errors.APIError(429, {"error": {"message": "Quota exceeded"}}, None)
+        rate_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[err_429, err_429, err_429],
+        )
+        provider_429 = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: rate_client,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(ResearchGenerationError) as rate_ctx:
+            ResearchAgent(provider=provider_429).research("Explain backpropagation")
+        self.assertIn("rate limit", str(rate_ctx.exception).lower())
+
+    def test_parses_fenced_json_and_rejects_empty_failed_or_malformed_responses(self) -> None:
+        settings = Settings(gemini_api_key="test-fake-key", gemini_max_retries=0)
+
+        # Accepts JSON wrapped in markdown code fences cleanly
+        fenced_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[
+                SimpleNamespace(status="completed", output_text=f"```json\n{_valid_json_str()}\n```")
+            ],
+        )
+        report = ResearchAgent(
+            provider=GeminiResearchProvider(settings=settings, client_factory=lambda _k: fenced_client)
+        ).research("How do neural networks learn?")
+        self.assertEqual(report.title, "How Neural Networks Learn")
+
+        invalid_outputs: list[Any] = [
+            None,
+            SimpleNamespace(status="failed", output_text=_valid_json_str()),
+            SimpleNamespace(status="completed", output_text="   "),
+            SimpleNamespace(status="completed", output_text=_valid_json_str(title="N/A")),
+            SimpleNamespace(status="completed", output_text=_valid_json_str(conclusion="   ")),
+            SimpleNamespace(
+                status="completed",
+                output_text=_valid_json_str(
+                    sections=[
+                        {"heading": "Basics", "key_points": ["Valid point one."]},
+                        {"heading": "basics", "key_points": ["Duplicate heading section."]},
+                    ]
+                ),
+            ),
+            SimpleNamespace(
+                status="completed",
+                output_text=_valid_json_str(
+                    sections=[{"heading": "Empty Points", "key_points": ["N/A", "   "]}]
+                ),
+            ),
+        ]
+
+        for idx, bad_interaction in enumerate(invalid_outputs):
+            with self.subTest(case=idx):
+                bad_client = _SequenceClient(
+                    model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+                    interaction_outcomes=[bad_interaction],
+                )
+                provider = GeminiResearchProvider(settings=settings, client_factory=lambda _k: bad_client)
+                with self.assertRaises(ResearchGenerationError):
+                    ResearchAgent(provider=provider).research("How do neural networks learn?")
+
+    def test_research_agent_rejects_duplicate_headings_or_missing_request_summary(self) -> None:
+        bad_summary = ResearchReport(
+            question="Explain SQL",
+            title="SQL Basics",
+            request_summary="   ",
+            sections=[ResearchSection(heading="Queries", key_points=["SELECT fetches rows."])],
+            conclusion="SQL queries relational tables.",
+        )
+        with self.assertRaises(ResearchGenerationError):
+            ResearchAgent(provider=_FakeProviderReturning(bad_summary)).research("Explain SQL")
+
+        dup_headings = ResearchReport(
+            question="Explain SQL",
+            title="SQL Basics",
+            request_summary="Overview of SQL queries.",
+            sections=[
+                ResearchSection(heading="Queries", key_points=["SELECT fetches rows."]),
+                ResearchSection(heading="queries", key_points=["WHERE filters rows."]),
+            ],
+            conclusion="SQL queries relational tables.",
+        )
+        with self.assertRaises(ResearchGenerationError):
+            ResearchAgent(provider=_FakeProviderReturning(dup_headings)).research("Explain SQL")
+
+
+if __name__ == "__main__":
+    unittest.main()
