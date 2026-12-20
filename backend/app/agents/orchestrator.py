@@ -1,11 +1,13 @@
-"""Central Multi-Agent Orchestrator coordinating Team Manager, Research, Writer, and Reviewer."""
+"""Central Multi-Agent Orchestrator with dynamic workflow routing, progress tracking, and recovery."""
 
 import re
+from collections.abc import Callable
 
 from app.agents.models import (
     DEFAULT_VERIFICATION_DISCLAIMER,
     AgentRole,
     InvalidQuestionError,
+    InvalidWorkflowTypeError,
     InvalidWritingStyleError,
     MissingAPIKeyError,
     ModelUnavailableError,
@@ -13,20 +15,25 @@ from app.agents.models import (
     ReviewReport,
     StageStatus,
     StudyNotes,
+    TaskType,
     TeamPlan,
     WorkflowFinalOutput,
+    WorkflowProgress,
     WorkflowResult,
     WorkflowStageStatus,
+    WorkflowType,
     WritingStyle,
 )
 from app.agents.research_agent import ResearchAgent
-from app.agents.reviewer_agent import ReviewerAgent
-from app.agents.team_manager import TeamManagerAgent
-from app.agents.writer_agent import MAX_INSTRUCTIONS_LENGTH, WriterAgent
+from app.agents.reviewer_agent import LocalReviewerProvider, ReviewerAgent
+from app.agents.team_manager import RuleBasedPlanner, TeamManagerAgent
+from app.agents.writer_agent import MAX_INSTRUCTIONS_LENGTH, LocalWriterProvider, WriterAgent
 
 DEFAULT_MAX_REVISIONS = 1
 MAX_REVISIONS_LIMIT = 3
 DEFAULT_MIN_QUALITY_SCORE = 80
+
+ProgressCallback = Callable[[str, str, int], None]
 
 _SUMMARY_CUE_PATTERN = re.compile(
     r"\b(?:summary|summarize|brief|concise|recap|cheat sheet|highlights?|overview)\b",
@@ -88,19 +95,79 @@ def _build_revision_instructions(
     return normalized
 
 
-def _classify_research_error(exc: Exception) -> str:
-    """Map ResearchAgent exceptions into stable internal error codes."""
+def _classify_research_error(exc: Exception) -> tuple[str, str]:
+    """Return (error_code, recovery_hint) for a ResearchAgent exception."""
     if isinstance(exc, MissingAPIKeyError):
-        return "missing_api_key"
+        return (
+            "missing_api_key",
+            "Add a valid GEMINI_API_KEY to .env and retry the workflow.",
+        )
     if isinstance(exc, ModelUnavailableError):
-        return "model_unavailable"
+        return (
+            "model_unavailable",
+            "Check GEMINI_MODEL in .env and ensure your Gemini API key can access that model.",
+        )
     if isinstance(exc, InvalidQuestionError):
-        return "invalid_question"
-    return "research_failed"
+        return (
+            "invalid_question",
+            "Provide a clear research question with at least 3 alphanumeric characters.",
+        )
+    return (
+        "research_failed",
+        "Check network connectivity and Gemini API status, then retry.",
+    )
+
+
+class _ProgressTracker:
+    """Tracks selected-agent progress and records human-readable execution events."""
+
+    def __init__(self, callback: ProgressCallback | None = None) -> None:
+        self._callback = callback
+        self._events: list[str] = []
+        self._total_selected = 1  # Team Manager is always selected first.
+        self._completed_count = 0
+
+    def configure_selected_count(self, selected_agents: list[AgentRole]) -> None:
+        """Set total selected stages (Team Manager + dynamically selected specialists)."""
+        self._total_selected = 1 + len(selected_agents)
+
+    def _percent(self) -> int:
+        if self._total_selected <= 0:
+            return 0
+        return min(100, round((self._completed_count / self._total_selected) * 100))
+
+    def emit(self, stage: str, status: StageStatus, message: str, *, mark_completed: bool = False) -> None:
+        """Record a progress event and notify an optional callback."""
+        if mark_completed:
+            self._completed_count = min(self._total_selected, self._completed_count + 1)
+        pct = self._percent()
+        self._events.append(f"[{pct}%] {stage}: {message}")
+        if self._callback is not None:
+            self._callback(stage, status.value, pct)
+
+    def snapshot(self, stages: list[WorkflowStageStatus], current_stage: str) -> WorkflowProgress:
+        """Build a WorkflowProgress summary from final stage records."""
+        selected_stages = [s for s in stages if s.selected]
+        completed = sum(1 for s in selected_stages if s.status is StageStatus.COMPLETED)
+        failed = sum(1 for s in selected_stages if s.status is StageStatus.FAILED)
+        skipped = sum(1 for s in selected_stages if s.status is StageStatus.SKIPPED)
+        not_selected = sum(1 for s in stages if not s.selected)
+        total = len(selected_stages)
+        pct = min(100, round((completed / total) * 100)) if total else 0
+        return WorkflowProgress(
+            total_selected_agents=total,
+            completed_agents=completed,
+            failed_agents=failed,
+            skipped_agents=skipped,
+            not_selected_agents=not_selected,
+            percent_complete=pct,
+            current_stage=current_stage,
+            events=list(self._events),
+        )
 
 
 class MultiAgentOrchestrator:
-    """Coordinates User Question -> Team Manager -> Research -> Writer -> Reviewer -> Final Output."""
+    """Coordinates dynamic multi-agent workflows with progress tracking and recovery."""
 
     def __init__(
         self,
@@ -117,14 +184,18 @@ class MultiAgentOrchestrator:
     def _validate_options(
         self,
         *,
+        workflow_type: WorkflowType | str | None,
         writing_style: WritingStyle | str | None,
         auto_revise: bool,
         max_revisions: int,
         min_quality_score: int,
-    ) -> WritingStyle | None:
+        recover_on_error: bool,
+    ) -> tuple[WorkflowType | None, WritingStyle | None]:
         """Validate workflow options before starting any agent."""
         if not isinstance(auto_revise, bool):
             raise ValueError("auto_revise must be a boolean.")
+        if not isinstance(recover_on_error, bool):
+            raise ValueError("recover_on_error must be a boolean.")
         if isinstance(max_revisions, bool) or not isinstance(max_revisions, int):
             raise ValueError("max_revisions must be an integer.")
         if max_revisions < 0 or max_revisions > MAX_REVISIONS_LIMIT:
@@ -135,55 +206,93 @@ class MultiAgentOrchestrator:
             raise ValueError("min_quality_score must be an integer.")
         if min_quality_score < 0 or min_quality_score > 100:
             raise ValueError("min_quality_score must be between 0 and 100.")
-        if writing_style is not None:
-            return self.writer_agent.validate_style(writing_style)
-        return None
+
+        resolved_workflow = (
+            self.team_manager.validate_workflow_type(workflow_type)
+            if workflow_type is not None
+            else None
+        )
+        resolved_style = (
+            self.writer_agent.validate_style(writing_style)
+            if writing_style is not None
+            else None
+        )
+        return resolved_workflow, resolved_style
 
     def _build_stages(
         self,
         *,
+        selected_agents: set[AgentRole] | None,
+        workflow_type: WorkflowType,
         tm_status: StageStatus,
         tm_attempts: int = 0,
         tm_detail: str = "",
-        res_status: StageStatus = StageStatus.SKIPPED,
+        res_status: StageStatus | None = None,
         res_attempts: int = 0,
         res_detail: str = "",
-        wri_status: StageStatus = StageStatus.SKIPPED,
+        wri_status: StageStatus | None = None,
         wri_attempts: int = 0,
         wri_detail: str = "",
-        rev_status: StageStatus = StageStatus.SKIPPED,
+        rev_status: StageStatus | None = None,
         rev_attempts: int = 0,
         rev_detail: str = "",
     ) -> list[WorkflowStageStatus]:
-        """Create ordered stage status records for all four agents."""
+        """Build ordered status records distinguishing selected vs not_selected stages."""
+        active = (
+            selected_agents
+            if selected_agents is not None
+            else {AgentRole.RESEARCH, AgentRole.WRITER, AgentRole.REVIEWER}
+        )
+
+        def resolve_specialist(
+            role: AgentRole,
+            explicit_status: StageStatus | None,
+            explicit_detail: str,
+        ) -> tuple[bool, StageStatus, str]:
+            if role not in active:
+                return (
+                    False,
+                    StageStatus.NOT_SELECTED,
+                    explicit_detail or f"Not needed for '{workflow_type.value}' workflow.",
+                )
+            return True, explicit_status if explicit_status is not None else StageStatus.SKIPPED, explicit_detail
+
+        res_sel, res_st, res_msg = resolve_specialist(AgentRole.RESEARCH, res_status, res_detail)
+        wri_sel, wri_st, wri_msg = resolve_specialist(AgentRole.WRITER, wri_status, wri_detail)
+        rev_sel, rev_st, rev_msg = resolve_specialist(AgentRole.REVIEWER, rev_status, rev_detail)
+
         return [
             WorkflowStageStatus(
                 stage="team_manager",
                 agent_name="Team Manager Agent",
                 status=tm_status,
+                selected=True,
                 attempts=tm_attempts,
                 detail=tm_detail,
             ),
             WorkflowStageStatus(
                 stage="research",
                 agent_name="Research Agent",
-                status=res_status,
+                status=res_st,
+                selected=res_sel,
                 attempts=res_attempts,
-                detail=res_detail,
+                detail=res_msg,
             ),
             WorkflowStageStatus(
                 stage="writer",
                 agent_name="Writer Agent",
-                status=wri_status,
+                status=wri_st,
+                selected=wri_sel,
                 attempts=wri_attempts,
-                detail=wri_detail,
+                detail=wri_msg,
             ),
             WorkflowStageStatus(
                 stage="reviewer",
                 agent_name="Reviewer Agent",
-                status=rev_status,
+                status=rev_st,
+                selected=rev_sel,
                 attempts=rev_attempts,
-                detail=rev_detail,
+                detail=rev_msg,
             ),
         ]
 
@@ -191,102 +300,218 @@ class MultiAgentOrchestrator:
         self,
         question: str,
         *,
+        workflow_type: WorkflowType | str | None = None,
         writing_style: WritingStyle | str | None = None,
         auto_revise: bool = True,
         max_revisions: int = DEFAULT_MAX_REVISIONS,
         min_quality_score: int = DEFAULT_MIN_QUALITY_SCORE,
+        recover_on_error: bool = False,
+        progress_callback: ProgressCallback | None = None,
     ) -> WorkflowResult:
-        """Execute the full multi-agent pipeline with per-stage error handling and bounded revisions."""
+        """Execute a dynamic, intelligently routed multi-agent workflow."""
         safe_question = question.strip() if isinstance(question, str) else ""
+        tracker = _ProgressTracker(callback=progress_callback)
+        recovery_actions: list[str] = []
+
         try:
-            validated_style = self._validate_options(
+            requested_workflow, validated_style = self._validate_options(
+                workflow_type=workflow_type,
                 writing_style=writing_style,
                 auto_revise=auto_revise,
                 max_revisions=max_revisions,
                 min_quality_score=min_quality_score,
+                recover_on_error=recover_on_error,
             )
-        except (InvalidWritingStyleError, ValueError) as exc:
+        except (InvalidWorkflowTypeError, InvalidWritingStyleError, ValueError) as exc:
+            tracker.emit("configuration", StageStatus.FAILED, str(exc))
+            stages = self._build_stages(
+                selected_agents=None,
+                workflow_type=WorkflowType.FULL_MULTI_AGENT,
+                tm_status=StageStatus.SKIPPED,
+                tm_detail="Skipped due to invalid workflow options.",
+            )
             return WorkflowResult(
                 question=safe_question,
                 execution_status="failed",
-                stages=self._build_stages(
-                    tm_status=StageStatus.SKIPPED,
-                    tm_detail="Skipped due to invalid workflow options.",
-                ),
+                stages=stages,
+                progress=tracker.snapshot(stages, "configuration"),
+                recovery_hint="Check workflow_type, writing_style, max_revisions (0-3), and min_quality_score (0-100).",
                 error=str(exc),
                 error_stage="configuration",
                 error_code="invalid_configuration",
             )
 
-        # Stage 1: Team Manager Agent
+        # Stage 1: Team Manager Agent (classification + dynamic agent selection)
+        tm_attempts = 1
         try:
-            team_plan = self.team_manager.create_plan(question)
+            team_plan = self.team_manager.create_plan(question, workflow_type=requested_workflow)
         except InvalidQuestionError as exc:
+            tracker.emit("team_manager", StageStatus.FAILED, str(exc))
+            stages = self._build_stages(
+                selected_agents=None,
+                workflow_type=requested_workflow or WorkflowType.FULL_MULTI_AGENT,
+                tm_status=StageStatus.FAILED,
+                tm_attempts=tm_attempts,
+                tm_detail=str(exc),
+            )
             return WorkflowResult(
                 question=safe_question,
                 execution_status="failed",
-                stages=self._build_stages(
-                    tm_status=StageStatus.FAILED,
-                    tm_attempts=1,
-                    tm_detail=str(exc),
-                ),
+                stages=stages,
+                workflow_type=requested_workflow or WorkflowType.FULL_MULTI_AGENT,
+                progress=tracker.snapshot(stages, "team_manager"),
+                recovery_hint="Provide a non-empty question with at least 3 alphanumeric characters.",
                 error=str(exc),
                 error_stage="team_manager",
                 error_code="invalid_question",
             )
         except Exception as exc:
-            err_msg = str(exc) or "Team Manager failed to create a workflow plan."
-            return WorkflowResult(
-                question=safe_question,
-                execution_status="failed",
-                stages=self._build_stages(
-                    tm_status=StageStatus.FAILED,
-                    tm_attempts=1,
-                    tm_detail=err_msg,
-                ),
-                error=err_msg,
-                error_stage="team_manager",
-                error_code="planning_failed",
-            )
+            if recover_on_error and not isinstance(self.team_manager.planner, RuleBasedPlanner):
+                try:
+                    cleaned_q = self.team_manager.validate_question(question)
+                    team_plan = RuleBasedPlanner().plan(cleaned_q, workflow_type=requested_workflow)
+                    tm_attempts += 1
+                    recovery_actions.append(
+                        "Team Manager planner failed; recovered using built-in RuleBasedPlanner."
+                    )
+                except Exception:
+                    team_plan = None
+            else:
+                team_plan = None
 
-        tm_detail = f"Identified primary specialist '{team_plan.primary_agent.value}' ({team_plan.intent})."
+            if team_plan is None:
+                err_msg = str(exc) or "Team Manager failed to create a workflow plan."
+                tracker.emit("team_manager", StageStatus.FAILED, err_msg)
+                stages = self._build_stages(
+                    selected_agents=None,
+                    workflow_type=requested_workflow or WorkflowType.FULL_MULTI_AGENT,
+                    tm_status=StageStatus.FAILED,
+                    tm_attempts=tm_attempts,
+                    tm_detail=err_msg,
+                )
+                return WorkflowResult(
+                    question=safe_question,
+                    execution_status="failed",
+                    stages=stages,
+                    workflow_type=requested_workflow or WorkflowType.FULL_MULTI_AGENT,
+                    progress=tracker.snapshot(stages, "team_manager"),
+                    recovery_hint="Retry with default RuleBasedPlanner or enable recover_on_error=True.",
+                    error=err_msg,
+                    error_stage="team_manager",
+                    error_code="planning_failed",
+                )
+
+        active_workflow_type = team_plan.workflow_type
+        active_task_type = team_plan.task_type
+        selected_agents = list(team_plan.selected_agents)
+        selected_set = set(selected_agents)
+
+        tracker.configure_selected_count(selected_agents)
+        tm_detail = (
+            f"Classified '{active_task_type.value}' -> '{active_workflow_type.value}' "
+            f"(primary='{team_plan.primary_agent.value}', selected={[a.value for a in selected_agents]})."
+        )
+        tracker.emit("team_manager", StageStatus.COMPLETED, tm_detail, mark_completed=True)
 
         # Stage 2: Research Agent
-        research_task = _get_step_task(
-            team_plan,
-            AgentRole.RESEARCH,
-            f"Research key concepts for: {team_plan.question}",
-        )
-        try:
-            research_report = self.research_agent.research(
-                team_plan.question,
-                context=f"Team intent: {team_plan.intent}. Task: {research_task}",
+        research_report: ResearchReport | None = None
+        res_detail = ""
+        res_attempts = 0
+        if AgentRole.RESEARCH in selected_set:
+            res_attempts = 1
+            research_task = _get_step_task(
+                team_plan,
+                AgentRole.RESEARCH,
+                f"Research key concepts for: {team_plan.question}",
             )
-        except Exception as exc:
-            err_msg = str(exc) or "Research Agent failed to generate a report."
-            return WorkflowResult(
-                question=team_plan.question,
-                execution_status="failed",
-                stages=self._build_stages(
+            try:
+                research_report = self.research_agent.research(
+                    team_plan.question,
+                    context=f"Task type: {active_task_type.value}. Task: {research_task}",
+                )
+            except Exception as exc:
+                err_msg = str(exc) or "Research Agent failed to generate a report."
+                err_code, recovery_hint = _classify_research_error(exc)
+                tracker.emit("research", StageStatus.FAILED, err_msg)
+                stages = self._build_stages(
+                    selected_agents=selected_set,
+                    workflow_type=active_workflow_type,
                     tm_status=StageStatus.COMPLETED,
-                    tm_attempts=1,
+                    tm_attempts=tm_attempts,
                     tm_detail=tm_detail,
                     res_status=StageStatus.FAILED,
-                    res_attempts=1,
+                    res_attempts=res_attempts,
                     res_detail=err_msg,
-                ),
+                )
+                return WorkflowResult(
+                    question=team_plan.question,
+                    execution_status="failed",
+                    stages=stages,
+                    workflow_type=active_workflow_type,
+                    task_type=active_task_type,
+                    selected_agents=selected_agents,
+                    progress=tracker.snapshot(stages, "research"),
+                    team_plan=team_plan,
+                    recovery_actions=recovery_actions,
+                    recovery_hint=recovery_hint,
+                    error=err_msg,
+                    error_stage="research",
+                    error_code=err_code,
+                )
+
+            res_detail = (
+                f"Generated structured report '{research_report.title}' "
+                f"({len(research_report.sections)} sections, model={research_report.model})."
+            )
+            tracker.emit("research", StageStatus.COMPLETED, res_detail, mark_completed=True)
+
+        # Short-circuit cleanly for Research-Only workflow (prevent unnecessary Writer/Reviewer calls)
+        if AgentRole.WRITER not in selected_set:
+            assert research_report is not None
+            tracker.emit(
+                "writer",
+                StageStatus.NOT_SELECTED,
+                f"Skipped Writer Agent (not selected for '{active_workflow_type.value}').",
+            )
+            tracker.emit(
+                "reviewer",
+                StageStatus.NOT_SELECTED,
+                f"Skipped Reviewer Agent (not selected for '{active_workflow_type.value}').",
+            )
+            stages = self._build_stages(
+                selected_agents=selected_set,
+                workflow_type=active_workflow_type,
+                tm_status=StageStatus.COMPLETED,
+                tm_attempts=tm_attempts,
+                tm_detail=tm_detail,
+                res_status=StageStatus.COMPLETED,
+                res_attempts=res_attempts,
+                res_detail=res_detail,
+            )
+            final_output = WorkflowFinalOutput(
+                title=research_report.title,
+                markdown=research_report.to_markdown(),
+                quality_score=None,
+                factual_accuracy_verified=False,
+                verification_disclaimer=DEFAULT_VERIFICATION_DISCLAIMER,
+                ready_for_study=True,
+            )
+            return WorkflowResult(
+                question=team_plan.question,
+                execution_status="completed_with_recovery" if recovery_actions else "completed",
+                stages=stages,
+                workflow_type=active_workflow_type,
+                task_type=active_task_type,
+                selected_agents=selected_agents,
+                progress=tracker.snapshot(stages, "final_output"),
                 team_plan=team_plan,
-                error=err_msg,
-                error_stage="research",
-                error_code=_classify_research_error(exc),
+                research_report=research_report,
+                final_output=final_output,
+                recovery_actions=recovery_actions,
             )
 
-        res_detail = (
-            f"Generated structured report '{research_report.title}' "
-            f"({len(research_report.sections)} sections, model={research_report.model})."
-        )
-
-        # Stage 3: Writer Agent (accepts structured ResearchReport directly)
+        # Stage 3: Writer Agent (receives structured ResearchReport directly)
+        assert research_report is not None
         writer_task = _get_step_task(
             team_plan,
             AgentRole.WRITER,
@@ -299,6 +524,8 @@ class MultiAgentOrchestrator:
             self.writer_agent,
         )
         writer_attempts = 1
+        study_notes: StudyNotes | None = None
+
         try:
             study_notes = self.writer_agent.write_notes(
                 research_report,
@@ -306,29 +533,105 @@ class MultiAgentOrchestrator:
                 instructions=writer_task,
             )
         except Exception as exc:
-            err_msg = str(exc) or "Writer Agent failed to create study notes."
-            return WorkflowResult(
-                question=team_plan.question,
-                execution_status="partial_failure",
-                stages=self._build_stages(
+            if recover_on_error and not isinstance(self.writer_agent.provider, LocalWriterProvider):
+                try:
+                    study_notes = LocalWriterProvider().generate_study_notes(
+                        research_report,
+                        style=resolved_style,
+                        instructions=writer_task,
+                    )
+                    writer_attempts += 1
+                    recovery_actions.append(
+                        "Writer provider failed; recovered using built-in LocalWriterProvider."
+                    )
+                except Exception:
+                    study_notes = None
+
+            if study_notes is None:
+                err_msg = str(exc) or "Writer Agent failed to create study notes."
+                tracker.emit("writer", StageStatus.FAILED, err_msg)
+                stages = self._build_stages(
+                    selected_agents=selected_set,
+                    workflow_type=active_workflow_type,
                     tm_status=StageStatus.COMPLETED,
-                    tm_attempts=1,
+                    tm_attempts=tm_attempts,
                     tm_detail=tm_detail,
                     res_status=StageStatus.COMPLETED,
-                    res_attempts=1,
+                    res_attempts=res_attempts,
                     res_detail=res_detail,
                     wri_status=StageStatus.FAILED,
                     wri_attempts=writer_attempts,
                     wri_detail=err_msg,
-                ),
+                )
+                return WorkflowResult(
+                    question=team_plan.question,
+                    execution_status="partial_failure",
+                    stages=stages,
+                    workflow_type=active_workflow_type,
+                    task_type=active_task_type,
+                    selected_agents=selected_agents,
+                    progress=tracker.snapshot(stages, "writer"),
+                    team_plan=team_plan,
+                    research_report=research_report,
+                    recovery_actions=recovery_actions,
+                    recovery_hint=(
+                        "Research succeeded. Retry writing or enable recover_on_error=True "
+                        "to fall back to LocalWriterProvider."
+                    ),
+                    error=err_msg,
+                    error_stage="writer",
+                    error_code="writing_failed",
+                )
+
+        wri_initial_detail = (
+            f"Generated {study_notes.style.value} study notes ({len(study_notes.sections)} sections)."
+        )
+        tracker.emit("writer", StageStatus.COMPLETED, wri_initial_detail, mark_completed=True)
+
+        # Short-circuit cleanly for Research + Writing workflow (prevent unnecessary Reviewer call)
+        if AgentRole.REVIEWER not in selected_set:
+            tracker.emit(
+                "reviewer",
+                StageStatus.NOT_SELECTED,
+                f"Skipped Reviewer Agent (not selected for '{active_workflow_type.value}').",
+            )
+            stages = self._build_stages(
+                selected_agents=selected_set,
+                workflow_type=active_workflow_type,
+                tm_status=StageStatus.COMPLETED,
+                tm_attempts=tm_attempts,
+                tm_detail=tm_detail,
+                res_status=StageStatus.COMPLETED,
+                res_attempts=res_attempts,
+                res_detail=res_detail,
+                wri_status=StageStatus.COMPLETED,
+                wri_attempts=writer_attempts,
+                wri_detail=wri_initial_detail,
+            )
+            final_output = WorkflowFinalOutput(
+                title=study_notes.title,
+                markdown=study_notes.to_markdown(),
+                quality_score=None,
+                factual_accuracy_verified=False,
+                verification_disclaimer=DEFAULT_VERIFICATION_DISCLAIMER,
+                ready_for_study=True,
+            )
+            return WorkflowResult(
+                question=team_plan.question,
+                execution_status="completed_with_recovery" if recovery_actions else "completed",
+                stages=stages,
+                workflow_type=active_workflow_type,
+                task_type=active_task_type,
+                selected_agents=selected_agents,
+                progress=tracker.snapshot(stages, "final_output"),
                 team_plan=team_plan,
                 research_report=research_report,
-                error=err_msg,
-                error_stage="writer",
-                error_code="writing_failed",
+                study_notes=study_notes,
+                final_output=final_output,
+                recovery_actions=recovery_actions,
             )
 
-        # Stage 4: Reviewer Agent + Bounded Revision Loop
+        # Stage 4: Reviewer Agent + Bounded Revision Loop (for full_multi_agent only)
         reviewer_task = _get_step_task(
             team_plan,
             AgentRole.REVIEWER,
@@ -337,46 +640,79 @@ class MultiAgentOrchestrator:
         reviewer_attempts = 1
         revisions_performed = 0
         revision_triggered = False
+        review_report: ReviewReport | None = None
 
         try:
             review_report = self.reviewer_agent.review(study_notes, focus=reviewer_task)
         except Exception as exc:
-            err_msg = str(exc) or "Reviewer Agent failed to review study notes."
-            wri_detail = f"Generated {study_notes.style.value} study notes ({len(study_notes.sections)} sections)."
-            return WorkflowResult(
-                question=team_plan.question,
-                execution_status="partial_failure",
-                stages=self._build_stages(
+            if recover_on_error and not isinstance(self.reviewer_agent.provider, LocalReviewerProvider):
+                try:
+                    review_report = LocalReviewerProvider().generate_review(
+                        study_notes,
+                        focus=reviewer_task,
+                    )
+                    reviewer_attempts += 1
+                    recovery_actions.append(
+                        "Reviewer provider failed; recovered using built-in LocalReviewerProvider."
+                    )
+                except Exception:
+                    review_report = None
+
+            if review_report is None:
+                err_msg = str(exc) or "Reviewer Agent failed to review study notes."
+                tracker.emit("reviewer", StageStatus.FAILED, err_msg)
+                stages = self._build_stages(
+                    selected_agents=selected_set,
+                    workflow_type=active_workflow_type,
                     tm_status=StageStatus.COMPLETED,
-                    tm_attempts=1,
+                    tm_attempts=tm_attempts,
                     tm_detail=tm_detail,
                     res_status=StageStatus.COMPLETED,
-                    res_attempts=1,
+                    res_attempts=res_attempts,
                     res_detail=res_detail,
                     wri_status=StageStatus.COMPLETED,
                     wri_attempts=writer_attempts,
-                    wri_detail=wri_detail,
+                    wri_detail=wri_initial_detail,
                     rev_status=StageStatus.FAILED,
                     rev_attempts=reviewer_attempts,
                     rev_detail=err_msg,
-                ),
-                team_plan=team_plan,
-                research_report=research_report,
-                study_notes=study_notes,
-                final_output=WorkflowFinalOutput(
-                    title=study_notes.title,
-                    markdown=study_notes.to_markdown(),
-                    quality_score=None,
-                    factual_accuracy_verified=False,
-                    verification_disclaimer=DEFAULT_VERIFICATION_DISCLAIMER,
-                    ready_for_study=False,
-                ),
-                error=err_msg,
-                error_stage="reviewer",
-                error_code="review_failed",
-            )
+                )
+                return WorkflowResult(
+                    question=team_plan.question,
+                    execution_status="partial_failure",
+                    stages=stages,
+                    workflow_type=active_workflow_type,
+                    task_type=active_task_type,
+                    selected_agents=selected_agents,
+                    progress=tracker.snapshot(stages, "reviewer"),
+                    team_plan=team_plan,
+                    research_report=research_report,
+                    study_notes=study_notes,
+                    final_output=WorkflowFinalOutput(
+                        title=study_notes.title,
+                        markdown=study_notes.to_markdown(),
+                        quality_score=None,
+                        factual_accuracy_verified=False,
+                        verification_disclaimer=DEFAULT_VERIFICATION_DISCLAIMER,
+                        ready_for_study=False,
+                    ),
+                    recovery_actions=recovery_actions,
+                    recovery_hint=(
+                        "Study notes were generated, but review failed. Enable recover_on_error=True "
+                        "to fall back to LocalReviewerProvider."
+                    ),
+                    error=err_msg,
+                    error_stage="reviewer",
+                    error_code="review_failed",
+                )
 
-        if auto_revise and max_revisions > 0 and _has_important_issues(review_report, min_quality_score):
+        allow_revisions = (
+            auto_revise
+            and max_revisions > 0
+            and active_workflow_type is WorkflowType.FULL_MULTI_AGENT
+        )
+
+        if allow_revisions and _has_important_issues(review_report, min_quality_score):
             revision_triggered = True
             while revisions_performed < max_revisions and _has_important_issues(
                 review_report, min_quality_score
@@ -387,6 +723,11 @@ class MultiAgentOrchestrator:
                     review_report,
                     next_revision,
                 )
+                tracker.emit(
+                    "writer",
+                    StageStatus.COMPLETED,
+                    f"Starting revision {next_revision}/{max_revisions} based on review feedback.",
+                )
 
                 writer_attempts += 1
                 try:
@@ -396,27 +737,40 @@ class MultiAgentOrchestrator:
                         instructions=revision_instructions,
                     )
                 except Exception as exc:
+                    if recover_on_error:
+                        recovery_actions.append(
+                            f"Revision {next_revision} failed; preserved previous valid study notes."
+                        )
+                        break
                     err_msg = str(exc) or "Writer Agent failed during revision."
+                    tracker.emit("writer", StageStatus.FAILED, err_msg)
+                    stages = self._build_stages(
+                        selected_agents=selected_set,
+                        workflow_type=active_workflow_type,
+                        tm_status=StageStatus.COMPLETED,
+                        tm_attempts=tm_attempts,
+                        tm_detail=tm_detail,
+                        res_status=StageStatus.COMPLETED,
+                        res_attempts=res_attempts,
+                        res_detail=res_detail,
+                        wri_status=StageStatus.FAILED,
+                        wri_attempts=writer_attempts,
+                        wri_detail=err_msg,
+                        rev_status=StageStatus.COMPLETED,
+                        rev_attempts=reviewer_attempts,
+                        rev_detail=(
+                            f"Initial review scored {review_report.quality_score}/100; "
+                            "revision could not complete."
+                        ),
+                    )
                     return WorkflowResult(
                         question=team_plan.question,
                         execution_status="partial_failure",
-                        stages=self._build_stages(
-                            tm_status=StageStatus.COMPLETED,
-                            tm_attempts=1,
-                            tm_detail=tm_detail,
-                            res_status=StageStatus.COMPLETED,
-                            res_attempts=1,
-                            res_detail=res_detail,
-                            wri_status=StageStatus.FAILED,
-                            wri_attempts=writer_attempts,
-                            wri_detail=err_msg,
-                            rev_status=StageStatus.COMPLETED,
-                            rev_attempts=reviewer_attempts,
-                            rev_detail=(
-                                f"Initial review scored {review_report.quality_score}/100; "
-                                "revision could not complete."
-                            ),
-                        ),
+                        stages=stages,
+                        workflow_type=active_workflow_type,
+                        task_type=active_task_type,
+                        selected_agents=selected_agents,
+                        progress=tracker.snapshot(stages, "writer_revision"),
                         team_plan=team_plan,
                         research_report=research_report,
                         study_notes=study_notes,
@@ -431,6 +785,8 @@ class MultiAgentOrchestrator:
                         ),
                         revisions_performed=revisions_performed,
                         revision_triggered=revision_triggered,
+                        recovery_actions=recovery_actions,
+                        recovery_hint="Set recover_on_error=True to preserve initial notes if a revision fails.",
                         error=err_msg,
                         error_stage="writer_revision",
                         error_code="revision_writing_failed",
@@ -443,28 +799,46 @@ class MultiAgentOrchestrator:
                 try:
                     review_report = self.reviewer_agent.review(study_notes, focus=reviewer_task)
                 except Exception as exc:
+                    if recover_on_error:
+                        review_report = LocalReviewerProvider().generate_review(
+                            study_notes,
+                            focus=reviewer_task,
+                        )
+                        recovery_actions.append(
+                            f"Review during revision {next_revision} failed; recovered with LocalReviewerProvider."
+                        )
+                        break
+
                     err_msg = str(exc) or "Reviewer Agent failed while checking revised notes."
                     wri_detail = (
                         f"Generated {study_notes.style.value} study notes "
                         f"(revisions={revisions_performed})."
                     )
+                    tracker.emit("reviewer", StageStatus.FAILED, err_msg)
+                    stages = self._build_stages(
+                        selected_agents=selected_set,
+                        workflow_type=active_workflow_type,
+                        tm_status=StageStatus.COMPLETED,
+                        tm_attempts=tm_attempts,
+                        tm_detail=tm_detail,
+                        res_status=StageStatus.COMPLETED,
+                        res_attempts=res_attempts,
+                        res_detail=res_detail,
+                        wri_status=StageStatus.COMPLETED,
+                        wri_attempts=writer_attempts,
+                        wri_detail=wri_detail,
+                        rev_status=StageStatus.FAILED,
+                        rev_attempts=reviewer_attempts,
+                        rev_detail=err_msg,
+                    )
                     return WorkflowResult(
                         question=team_plan.question,
                         execution_status="partial_failure",
-                        stages=self._build_stages(
-                            tm_status=StageStatus.COMPLETED,
-                            tm_attempts=1,
-                            tm_detail=tm_detail,
-                            res_status=StageStatus.COMPLETED,
-                            res_attempts=1,
-                            res_detail=res_detail,
-                            wri_status=StageStatus.COMPLETED,
-                            wri_attempts=writer_attempts,
-                            wri_detail=wri_detail,
-                            rev_status=StageStatus.FAILED,
-                            rev_attempts=reviewer_attempts,
-                            rev_detail=err_msg,
-                        ),
+                        stages=stages,
+                        workflow_type=active_workflow_type,
+                        task_type=active_task_type,
+                        selected_agents=selected_agents,
+                        progress=tracker.snapshot(stages, "reviewer_revision"),
                         team_plan=team_plan,
                         research_report=research_report,
                         study_notes=study_notes,
@@ -478,6 +852,8 @@ class MultiAgentOrchestrator:
                         ),
                         revisions_performed=revisions_performed,
                         revision_triggered=revision_triggered,
+                        recovery_actions=recovery_actions,
+                        recovery_hint="Enable recover_on_error=True to fall back to LocalReviewerProvider.",
                         error=err_msg,
                         error_stage="reviewer_revision",
                         error_code="revision_review_failed",
@@ -490,6 +866,24 @@ class MultiAgentOrchestrator:
         rev_detail = (
             f"Scored {review_report.quality_score}/100 across 5 categories "
             f"(issues={len(review_report.issues)}, factual_accuracy_verified={review_report.factual_accuracy_verified})."
+        )
+        tracker.emit("reviewer", StageStatus.COMPLETED, rev_detail, mark_completed=True)
+
+        stages = self._build_stages(
+            selected_agents=selected_set,
+            workflow_type=active_workflow_type,
+            tm_status=StageStatus.COMPLETED,
+            tm_attempts=tm_attempts,
+            tm_detail=tm_detail,
+            res_status=StageStatus.COMPLETED,
+            res_attempts=res_attempts,
+            res_detail=res_detail,
+            wri_status=StageStatus.COMPLETED,
+            wri_attempts=writer_attempts,
+            wri_detail=wri_detail,
+            rev_status=StageStatus.COMPLETED,
+            rev_attempts=reviewer_attempts,
+            rev_detail=rev_detail,
         )
         final_output = WorkflowFinalOutput(
             title=study_notes.title,
@@ -504,21 +898,12 @@ class MultiAgentOrchestrator:
 
         return WorkflowResult(
             question=team_plan.question,
-            execution_status="completed",
-            stages=self._build_stages(
-                tm_status=StageStatus.COMPLETED,
-                tm_attempts=1,
-                tm_detail=tm_detail,
-                res_status=StageStatus.COMPLETED,
-                res_attempts=1,
-                res_detail=res_detail,
-                wri_status=StageStatus.COMPLETED,
-                wri_attempts=writer_attempts,
-                wri_detail=wri_detail,
-                rev_status=StageStatus.COMPLETED,
-                rev_attempts=reviewer_attempts,
-                rev_detail=rev_detail,
-            ),
+            execution_status="completed_with_recovery" if recovery_actions else "completed",
+            stages=stages,
+            workflow_type=active_workflow_type,
+            task_type=active_task_type,
+            selected_agents=selected_agents,
+            progress=tracker.snapshot(stages, "final_output"),
             team_plan=team_plan,
             research_report=research_report,
             study_notes=study_notes,
@@ -526,4 +911,5 @@ class MultiAgentOrchestrator:
             final_output=final_output,
             revisions_performed=revisions_performed,
             revision_triggered=revision_triggered,
+            recovery_actions=recovery_actions,
         )

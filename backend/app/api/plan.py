@@ -7,7 +7,10 @@ from app.agents import (
     AgentPlanningError,
     AgentRole,
     InvalidQuestionError,
+    InvalidWorkflowTypeError,
+    TaskType,
     TeamManagerAgent,
+    WorkflowType,
 )
 
 router = APIRouter(tags=["Planning"])
@@ -28,6 +31,11 @@ class PlanRequest(BaseModel):
         description="Your research or study question for the AI Agent Team.",
         examples=["Explain how photosynthesis works in simple terms"],
     )
+    workflow_type: WorkflowType | None = Field(
+        default=None,
+        description="Optional workflow mode override (auto-selected if omitted).",
+        examples=[None],
+    )
 
 
 class WorkflowStepResponse(BaseModel):
@@ -47,15 +55,18 @@ class PlanResponse(BaseModel):
     intent: str
     reasoning: str
     mode: str
+    task_type: TaskType
+    workflow_type: WorkflowType
+    selected_agents: list[AgentRole]
     workflow: list[WorkflowStepResponse]
 
 
 @router.post(
     "/plan",
     response_model=PlanResponse,
-    summary="Create a multi-agent research or study workflow plan",
+    summary="Create a dynamic multi-agent research or study workflow plan",
     responses={
-        400: {"description": "Question is empty, too short, or invalid."},
+        400: {"description": "Question or workflow_type is empty or invalid."},
         500: {"description": "Unexpected error while planning the workflow."},
     },
 )
@@ -63,10 +74,13 @@ def create_agent_plan(
     payload: PlanRequest,
     manager: TeamManagerAgent = Depends(get_team_manager),
 ) -> PlanResponse:
-    """Analyze a question, pick the primary specialist agent, and return a 3-agent workflow."""
+    """Classify a request, select only needed specialists, and return the workflow plan."""
     try:
-        team_plan = manager.create_plan(payload.question)
-    except InvalidQuestionError as exc:
+        team_plan = manager.create_plan(
+            payload.question,
+            workflow_type=payload.workflow_type,
+        )
+    except (InvalidQuestionError, InvalidWorkflowTypeError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -83,6 +97,9 @@ def create_agent_plan(
         intent=team_plan.intent,
         reasoning=team_plan.reasoning,
         mode=team_plan.mode,
+        task_type=team_plan.task_type,
+        workflow_type=team_plan.workflow_type,
+        selected_agents=team_plan.selected_agents,
         workflow=[
             WorkflowStepResponse(
                 step_number=step.step_number,

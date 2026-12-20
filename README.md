@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 6 — Central Multi-Agent Orchestrator (`POST /workflow`)**
-> The backend now connects all four agents (**Team Manager → Research → Writer → Reviewer → Final Output**) through `MultiAgentOrchestrator` in `backend/app/agents/orchestrator.py` and exposes a `POST /workflow` endpoint with per-stage status tracking, graceful error handling, and bounded auto-revisions while keeping `/`, `/health`, `/plan`, and `/research` intact.
+> **Current Stage: Day 7 — Intelligent Workflow Automation (Dynamic Selection & Progress Tracking)**
+> `TeamManagerAgent` now classifies requests into task types (`fact_lookup`, `study_writing`, `guided_study`, `comprehensive_study`) and dynamically selects only the required specialists across 4 workflow types (`research_only`, `research_and_writing`, `research_writing_review`, `full_multi_agent`), with progress tracking, `not_selected` stage statuses, and configurable error recovery.
 
 ## Planned Tech Stack
 
@@ -53,8 +53,9 @@ AI-Agent-Team2/
 │   │   ├── test_research_api.py    # Integration tests for /research, /plan, and /health
 │   │   ├── test_writer_agent.py    # Mocked WriterAgent unit tests (summary & detailed)
 │   │   ├── test_reviewer_agent.py  # Sample & mocked ReviewerAgent unit tests
-│   │   ├── test_orchestrator.py    # Mocked MultiAgentOrchestrator pipeline & loop tests
-│   │   └── test_workflow_api.py    # Integration tests for /workflow and existing endpoints
+│   │   ├── test_orchestrator.py        # Mocked MultiAgentOrchestrator pipeline & loop tests
+│   │   ├── test_workflow_api.py        # Integration tests for /workflow and existing endpoints
+│   │   └── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -216,20 +217,41 @@ User Question ─▶ Team Manager (TeamPlan)
                 Final Output (Markdown + quality score + disclaimer)
 ```
 
-- **Per-Stage Status Tracking:** Every stage (`team_manager`, `research`, `writer`, `reviewer`) records `completed`, `failed`, or `skipped`, attempt count, and a safe summary.
-- **Graceful Stage Error Handling:** Failures at any stage are captured in `WorkflowResult` (`execution_status`: `"completed"`, `"partial_failure"`, or `"failed"`) without crashing the API or generating fake research.
-- **Bounded Revision Loop:** Set `auto_revise=True` and `max_revisions` (`0–3`, default `1`) to regenerate study notes using reviewer feedback when important issues are found.
+- **Per-Stage Status Tracking (`selected` + `StageStatus`):** Every stage (`team_manager`, `research`, `writer`, `reviewer`) records `completed`, `failed`, `skipped` (if an upstream step failed), or `not_selected` (when skipped intentionally to prevent unnecessary agent execution).
+- **Progress Tracking (`WorkflowProgress`):** Reports `total_selected_agents`, `completed_agents`, `percent_complete`, `current_stage`, and a chronological `events` log (plus optional `progress_callback`).
+- **Graceful Error Handling & Recovery:** Failures are captured in `WorkflowResult` (`"completed"`, `"completed_with_recovery"`, `"partial_failure"`, or `"failed"`). Setting `recover_on_error=True` enables built-in fallback recovery for planner/writer/reviewer/revision failures while never inventing fake research.
+- **Bounded Revision Loop:** In `full_multi_agent` mode, set `auto_revise=True` and `max_revisions` (`0–3`, default `1`) to regenerate study notes using reviewer feedback when important issues are found.
+
+## Intelligent Workflow Types (Day 7)
+
+| Request Example | Classified `TaskType` | Selected `WorkflowType` | Executed Agents |
+| :--- | :--- | :--- | :--- |
+| `"Find facts about Python generators"` | `fact_lookup` | `research_only` | Team Manager → Research |
+| `"Create flashcards for cellular respiration"` | `study_writing` | `research_and_writing` | Team Manager → Research → Writer |
+| `"Write and review a study guide on SQL joins"` | `guided_study` | `research_writing_review` | Team Manager → Research → Writer → Reviewer (single pass) |
+| `"How does photosynthesis convert sunlight into energy?"` | `comprehensive_study` | `full_multi_agent` | Team Manager → Research → Writer → Reviewer (+ bounded revisions) |
+
+You can also pass `"workflow_type"` explicitly to `POST /plan` or `POST /workflow` to override automatic classification.
 
 ### Example: `POST /workflow`
 
-**Request:**
+**Request (Automatic Selection or Explicit Override):**
 ```json
 {
   "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "workflow_type": null,
   "writing_style": "detailed",
   "auto_revise": true,
   "max_revisions": 1,
-  "min_quality_score": 80
+  "min_quality_score": 80,
+  "recover_on_error": false
+}
+```
+
+**Research-Only Request Example (Skips Writer & Reviewer):**
+```json
+{
+  "question": "Research only: what are Python generators?"
 }
 ```
 

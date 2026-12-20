@@ -1,4 +1,4 @@
-"""API route for running the full multi-agent study and research workflow."""
+"""API route for running intelligent, dynamic multi-agent study and research workflows."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -7,9 +7,12 @@ from app.agents import (
     DEFAULT_MAX_REVISIONS,
     DEFAULT_MIN_QUALITY_SCORE,
     MAX_REVISIONS_LIMIT,
+    AgentRole,
     MultiAgentOrchestrator,
     ReviewCategory,
     StageStatus,
+    TaskType,
+    WorkflowType,
     WritingStyle,
 )
 from app.api.plan import PlanResponse, WorkflowStepResponse
@@ -31,6 +34,14 @@ class WorkflowRequest(BaseModel):
         description="Your research or study question for the multi-agent team.",
         examples=["How does photosynthesis convert sunlight into chemical energy?"],
     )
+    workflow_type: WorkflowType | None = Field(
+        default=None,
+        description=(
+            "Optional workflow override ('research_only', 'research_and_writing', "
+            "'research_writing_review', or 'full_multi_agent'). Auto-selected if omitted."
+        ),
+        examples=[None],
+    )
     writing_style: WritingStyle | None = Field(
         default=None,
         description="Optional note style ('summary' or 'detailed'). Auto-selected if omitted.",
@@ -38,7 +49,7 @@ class WorkflowRequest(BaseModel):
     )
     auto_revise: bool = Field(
         default=True,
-        description="Automatically revise notes if the Reviewer finds important issues.",
+        description="Automatically revise notes in full_multi_agent mode if Reviewer finds important issues.",
     )
     max_revisions: int = Field(
         default=DEFAULT_MAX_REVISIONS,
@@ -52,6 +63,10 @@ class WorkflowRequest(BaseModel):
         le=100,
         description="Minimum review quality score (0 to 100) before triggering auto-revision.",
     )
+    recover_on_error: bool = Field(
+        default=False,
+        description="Attempt built-in fallback recovery on non-research stage errors.",
+    )
 
 
 class WorkflowStageResponse(BaseModel):
@@ -60,8 +75,22 @@ class WorkflowStageResponse(BaseModel):
     stage: str
     agent_name: str
     status: StageStatus
+    selected: bool
     attempts: int
     detail: str
+
+
+class WorkflowProgressResponse(BaseModel):
+    """Progress summary across dynamically selected workflow stages."""
+
+    total_selected_agents: int
+    completed_agents: int
+    failed_agents: int
+    skipped_agents: int
+    not_selected_agents: int
+    percent_complete: int
+    current_stage: str
+    events: list[str]
 
 
 class StudySectionResponse(BaseModel):
@@ -137,7 +166,11 @@ class WorkflowResponse(BaseModel):
 
     question: str
     execution_status: str
+    workflow_type: WorkflowType
+    task_type: TaskType
+    selected_agents: list[AgentRole]
     stages: list[WorkflowStageResponse]
+    progress: WorkflowProgressResponse | None = None
     team_plan: PlanResponse | None = None
     research_report: ResearchResponse | None = None
     study_notes: StudyNotesResponse | None = None
@@ -145,6 +178,8 @@ class WorkflowResponse(BaseModel):
     final_output: WorkflowFinalOutputResponse | None = None
     revisions_performed: int
     revision_triggered: bool
+    recovery_actions: list[str]
+    recovery_hint: str | None = None
     error: str | None = None
     error_stage: str | None = None
     error_code: str | None = None
@@ -153,7 +188,7 @@ class WorkflowResponse(BaseModel):
 @router.post(
     "/workflow",
     response_model=WorkflowResponse,
-    summary="Run the full multi-agent research, writing, and review workflow",
+    summary="Run an intelligent, dynamic multi-agent workflow",
     responses={
         400: {"description": "Question or workflow configuration is invalid."},
     },
@@ -162,13 +197,15 @@ def run_multi_agent_workflow(
     payload: WorkflowRequest,
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
 ) -> WorkflowResponse:
-    """Execute User Question -> Team Manager -> Research -> Writer -> Reviewer -> Final Output."""
+    """Classify the request, select required agents, execute them with progress tracking, and return results."""
     result = orchestrator.run_workflow(
         payload.question,
+        workflow_type=payload.workflow_type,
         writing_style=payload.writing_style,
         auto_revise=payload.auto_revise,
         max_revisions=payload.max_revisions,
         min_quality_score=payload.min_quality_score,
+        recover_on_error=payload.recover_on_error,
     )
 
     if result.error_code in ("invalid_question", "invalid_configuration"):
@@ -184,6 +221,9 @@ def run_multi_agent_workflow(
             intent=result.team_plan.intent,
             reasoning=result.team_plan.reasoning,
             mode=result.team_plan.mode,
+            task_type=result.team_plan.task_type,
+            workflow_type=result.team_plan.workflow_type,
+            selected_agents=result.team_plan.selected_agents,
             workflow=[
                 WorkflowStepResponse(
                     step_number=step.step_number,
@@ -289,19 +329,39 @@ def run_multi_agent_workflow(
         else None
     )
 
+    progress_resp = (
+        WorkflowProgressResponse(
+            total_selected_agents=result.progress.total_selected_agents,
+            completed_agents=result.progress.completed_agents,
+            failed_agents=result.progress.failed_agents,
+            skipped_agents=result.progress.skipped_agents,
+            not_selected_agents=result.progress.not_selected_agents,
+            percent_complete=result.progress.percent_complete,
+            current_stage=result.progress.current_stage,
+            events=result.progress.events,
+        )
+        if result.progress is not None
+        else None
+    )
+
     return WorkflowResponse(
         question=result.question,
         execution_status=result.execution_status,
+        workflow_type=result.workflow_type,
+        task_type=result.task_type,
+        selected_agents=result.selected_agents,
         stages=[
             WorkflowStageResponse(
                 stage=stage.stage,
                 agent_name=stage.agent_name,
                 status=stage.status,
+                selected=stage.selected,
                 attempts=stage.attempts,
                 detail=stage.detail,
             )
             for stage in result.stages
         ],
+        progress=progress_resp,
         team_plan=plan_resp,
         research_report=research_resp,
         study_notes=notes_resp,
@@ -309,6 +369,8 @@ def run_multi_agent_workflow(
         final_output=final_resp,
         revisions_performed=result.revisions_performed,
         revision_triggered=result.revision_triggered,
+        recovery_actions=result.recovery_actions,
+        recovery_hint=result.recovery_hint,
         error=result.error,
         error_stage=result.error_stage,
         error_code=result.error_code,

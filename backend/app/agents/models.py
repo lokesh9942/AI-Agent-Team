@@ -27,6 +27,10 @@ class AgentPlanningError(TeamManagerError):
     """Raised when creating an agent workflow plan fails unexpectedly."""
 
 
+class InvalidWorkflowTypeError(TeamManagerError, ValueError):
+    """Raised when an unsupported workflow_type is requested."""
+
+
 class ResearchAgentError(Exception):
     """Base exception for errors raised by the Research Agent."""
 
@@ -95,6 +99,25 @@ class StageStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    NOT_SELECTED = "not_selected"
+
+
+class TaskType(str, Enum):
+    """Classified user request type determined by TeamManagerAgent."""
+
+    FACT_LOOKUP = "fact_lookup"
+    STUDY_WRITING = "study_writing"
+    GUIDED_STUDY = "guided_study"
+    COMPREHENSIVE_STUDY = "comprehensive_study"
+
+
+class WorkflowType(str, Enum):
+    """Workflow execution modes supported by Team Manager and Orchestrator."""
+
+    RESEARCH_ONLY = "research_only"
+    RESEARCH_AND_WRITING = "research_and_writing"
+    RESEARCH_WRITING_REVIEW = "research_writing_review"
+    FULL_MULTI_AGENT = "full_multi_agent"
 
 
 def validate_question_text(question: str, max_length: int = MAX_QUESTION_LENGTH) -> str:
@@ -139,6 +162,11 @@ class TeamPlan:
     workflow: list[WorkflowStep]
     reasoning: str
     mode: str = "rule_based"
+    task_type: TaskType = TaskType.COMPREHENSIVE_STUDY
+    workflow_type: WorkflowType = WorkflowType.FULL_MULTI_AGENT
+    selected_agents: list[AgentRole] = field(
+        default_factory=lambda: [AgentRole.RESEARCH, AgentRole.WRITER, AgentRole.REVIEWER]
+    )
 
 
 @dataclass(frozen=True)
@@ -304,8 +332,23 @@ class WorkflowStageStatus:
     stage: str
     agent_name: str
     status: StageStatus
+    selected: bool = True
     attempts: int = 0
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class WorkflowProgress:
+    """Live/summary progress snapshot across selected stages in a workflow run."""
+
+    total_selected_agents: int
+    completed_agents: int
+    failed_agents: int
+    skipped_agents: int
+    not_selected_agents: int
+    percent_complete: int
+    current_stage: str
+    events: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -327,6 +370,10 @@ class WorkflowResult:
     question: str
     execution_status: str
     stages: list[WorkflowStageStatus]
+    workflow_type: WorkflowType = WorkflowType.FULL_MULTI_AGENT
+    task_type: TaskType = TaskType.COMPREHENSIVE_STUDY
+    selected_agents: list[AgentRole] = field(default_factory=list)
+    progress: WorkflowProgress | None = None
     team_plan: TeamPlan | None = None
     research_report: ResearchReport | None = None
     study_notes: StudyNotes | None = None
@@ -334,6 +381,8 @@ class WorkflowResult:
     final_output: WorkflowFinalOutput | None = None
     revisions_performed: int = 0
     revision_triggered: bool = False
+    recovery_actions: list[str] = field(default_factory=list)
+    recovery_hint: str | None = None
     error: str | None = None
     error_stage: str | None = None
     error_code: str | None = None
