@@ -2,133 +2,154 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 2 — Team Manager Agent & `/plan` Endpoint**
-> The backend now includes a modular **Team Manager Agent** (using built-in Python logic, no API keys required yet) and a `POST /plan` FastAPI endpoint that routes a user question and prepares a 3-step workflow for the Research, Writer, and Reviewer agents.
+> **Current Stage: Day 3 — Research Agent & Gemini Interactions API Integration**
+> The backend now includes a modular **Research Agent** powered by Google's official `google-genai` SDK (Interactions API + Pydantic structured JSON output), secure `.env` configuration, and a `POST /research` endpoint alongside `GET /health` and `POST /plan`.
 
 ## Planned Tech Stack
 
-- **Backend:** Python, FastAPI, Uvicorn
+- **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`)
 - **Frontend (later):** React.js, Tailwind CSS
 - **Storage & Vector DB (later):** SQLite, ChromaDB
-- **AI Provider (later):** Google Gemini API
+- **AI Provider:** Google Gemini API (`gemini-4-hydrogen` default, configurable via `GEMINI_MODEL`)
 
 ## Current Project Structure
 
 ```text
 AI-Agent-Team2/
-├── .gitignore                      # Tells Git which files/folders to ignore (.venv, .env, etc.)
-├── README.md                       # Project overview, architecture, and instructions
+├── .env.example                    # Template for environment variables (copy to .env)
+├── .gitignore                      # Excludes .venv, .env, caches, DB files, etc.
+├── README.md                       # Project overview, setup, and API guide
 ├── backend/
 │   ├── .venv/                      # Isolated Python virtual environment (ignored by Git)
 │   ├── app/
-│   │   ├── __init__.py             # Marks app as a Python package
-│   │   ├── main.py                 # FastAPI entry point (/, /health, and /plan router)
+│   │   ├── __init__.py
+│   │   ├── main.py                 # FastAPI entry point (/, /health, /plan, /research)
+│   │   ├── core/
+│   │   │   ├── __init__.py
+│   │   │   └── config.py           # Secure .env loader and Settings dataclass
+│   │   ├── services/
+│   │   │   ├── __init__.py
+│   │   │   └── gemini_client.py    # Official google-genai Interactions API wrapper
 │   │   ├── api/
-│   │   │   ├── __init__.py         # Exports API routers
-│   │   │   └── plan.py             # POST /plan endpoint + Pydantic request/response schemas
-│   │   ├── agents/
-│   │   │   ├── __init__.py         # Exports Team Manager classes and exceptions
-│   │   │   ├── models.py           # AgentRole, WorkflowStep, TeamPlan, and custom errors
-│   │   │   ├── base.py             # BasePlanner & BaseSpecialistAgent interfaces (Gemini-ready)
-│   │   │   └── team_manager.py     # RuleBasedPlanner and TeamManagerAgent coordinator
-│   │   └── services/               # Future database, ChromaDB, and Gemini API services
+│   │   │   ├── __init__.py
+│   │   │   ├── plan.py             # POST /plan endpoint (Team Manager)
+│   │   │   └── research.py         # POST /research endpoint (Research Agent)
+│   │   └── agents/
+│   │       ├── __init__.py
+│   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseSpecialistAgent
+│   │       ├── models.py           # Data models, shared validation, custom exceptions
+│   │       ├── team_manager.py     # RuleBasedPlanner and TeamManagerAgent
+│   │       └── research_agent.py   # Modular ResearchAgent producing structured reports
 │   ├── tests/
 │   │   ├── __init__.py
-│   │   ├── test_team_manager.py    # Unit tests for TeamManagerAgent routing & validation
-│   │   └── test_plan_api.py        # Integration tests for /health, /plan, and /docs
-│   └── requirements.txt            # Pinned Python dependencies for the backend
+│   │   ├── test_config.py          # Environment & secret-safety unit tests
+│   │   ├── test_team_manager.py    # Team Manager unit tests
+│   │   ├── test_plan_api.py        # Integration tests for /health and /plan
+│   │   ├── test_research_agent.py  # Mocked Gemini & ResearchAgent unit tests
+│   │   └── test_research_api.py    # Integration tests for /research, /plan, and /health
+│   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
 ```
 
-## Day 2 Architecture: How the Team Manager Works
+## Setup Instructions
 
-1. **Input Validation (`TeamManagerAgent.validate_question`):** Rejects non-strings, blank inputs, very short meaningless strings (`< 3` characters), and overly long inputs (`> 2000` characters) with a clear `InvalidQuestionError` (`HTTP 400` in the API).
-2. **Specialist Identification (`RuleBasedPlanner.identify_specialist`):** Inspects the question using clean Python keyword/phrase matching to identify which specialist should lead:
-   - `research` — factual, conceptual, and comparison questions (and sensible default).
-   - `writer` — drafting summaries, study guides, outlines, essays, or flashcards.
-   - `reviewer` — reviewing, proofreading, checking, or improving existing work.
-3. **3-Agent Workflow Preparation:** Builds an ordered 3-step workflow involving **Research Agent**, **Writer Agent**, and **Reviewer Agent**, with `depends_on` references showing which steps feed into later steps.
-4. **Gemini-Ready Design (`BasePlanner`):** `TeamManagerAgent` accepts any planner matching `BasePlanner`. Later, a `GeminiPlanner` can replace `RuleBasedPlanner` without rewriting `TeamManagerAgent` or the `/plan` route.
+### 1. Install Backend Dependencies
 
-## Getting Started
-
-Open PowerShell in `d:\AI-Agent-Team2`, activate the virtual environment, and start FastAPI:
+Open PowerShell in `d:\AI-Agent-Team2`:
 
 ```powershell
 cd backend
 .\.venv\Scripts\Activate.ps1
-uvicorn app.main:app --reload
+pip install -r requirements.txt
 ```
 
-> **Note:** If PowerShell blocks script activation (`Activate.ps1`), run directly without activating:
-> ```powershell
-> .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload
-> ```
+### 2. Configure Your Gemini API Key Securely
 
-### API Endpoints & Swagger UI
-
-Once the server is running, open your browser:
-
-- **Interactive API Docs (Swagger UI):** http://127.0.0.1:8000/docs
-- **Health Check:** `GET http://127.0.0.1:8000/health`
-- **Plan Workflow:** `POST http://127.0.0.1:8000/plan`
-
-### Testing `POST /plan` in Swagger UI
-
-1. Open http://127.0.0.1:8000/docs in your browser.
-2. Click **`POST /plan`** → **Try it out**.
-3. Enter a JSON request body:
-   ```json
-   {
-     "question": "Write a study guide on Python functions"
-   }
+1. Copy `.env.example` to `.env` (in either the project root `d:\AI-Agent-Team2\.env` or `d:\AI-Agent-Team2\backend\.env`):
+   ```powershell
+   copy .env.example .env
    ```
-4. Click **Execute** and inspect the `200` JSON response:
-   ```json
-   {
-     "question": "Write a study guide on Python functions",
-     "primary_agent": "writer",
-     "intent": "content_writing",
-     "reasoning": "Routed primarily to the Writer Agent to create structured study material, supported by Research first and Reviewer at the end. (Matched signals: 'write', 'study guide'.)",
-     "mode": "rule_based",
-     "workflow": [
-       {
-         "step_number": 1,
-         "agent": "research",
-         "task": "Collect essential facts and examples needed for: Write a study guide on Python functions",
-         "depends_on": []
-       },
-       {
-         "step_number": 2,
-         "agent": "writer",
-         "task": "Draft well-structured study content fulfilling: Write a study guide on Python functions",
-         "depends_on": [1]
-       },
-       {
-         "step_number": 3,
-         "agent": "reviewer",
-         "task": "Proofread and verify the draft for clarity and factual accuracy.",
-         "depends_on": [2]
-       }
-     ]
-   }
+2. Open `.env` and replace `your_gemini_api_key_here` with your key from [Google AI Studio](https://aistudio.google.com/apikey):
+   ```dotenv
+   GEMINI_API_KEY=your_actual_key_here
+   GEMINI_MODEL=gemini-4-hydrogen
    ```
+3. Never commit `.env` to Git—`.gitignore` already blocks `.env` and `.env.*`.
 
-## Running Tests
+> **Without an API key:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. Calling `POST /research` without a valid key returns `HTTP 503` with setup instructions instead of generating fake research.
+
+### 3. Start the FastAPI Server
 
 From `d:\AI-Agent-Team2\backend` (with `.venv` activated):
 
 ```powershell
-python -m unittest discover -s tests -v
+uvicorn app.main:app --reload
 ```
 
-Or from the project root `d:\AI-Agent-Team2`:
+Or directly from the project root `d:\AI-Agent-Team2`:
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload
+```
+
+Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
+
+## API Endpoints & Examples
+
+- `GET /health` — Check whether the backend is running.
+- `POST /plan` — Ask the Team Manager Agent to route a question and prepare a 3-agent workflow.
+- `POST /research` — Ask the Research Agent to generate a structured research report.
+
+### Example: `POST /research`
+
+**Request:**
+```json
+{
+  "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "context": ""
+}
+```
+
+**Success Response (`HTTP 200` when `GEMINI_API_KEY` is configured):**
+```json
+{
+  "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "title": "How Photosynthesis Converts Sunlight into Chemical Energy",
+  "request_summary": "Explains the two main stages plants use to capture sunlight and build glucose.",
+  "sections": [
+    {
+      "heading": "Light-Dependent Reactions",
+      "key_points": [
+        "Occur in the thylakoid membranes of chloroplasts.",
+        "Chlorophyll absorbs light energy to split water molecules and produce ATP and NADPH."
+      ]
+    },
+    {
+      "heading": "The Calvin Cycle",
+      "key_points": [
+        "Takes place in the chloroplast stroma.",
+        "Uses ATP and NADPH to convert carbon dioxide into glucose."
+      ]
+    }
+  ],
+  "conclusion": "Photosynthesis transforms light energy into stored chemical bonds inside glucose.",
+  "mode": "gemini",
+  "model": "gemini-4-hydrogen"
+}
+```
+
+**Missing Key Response (`HTTP 503` when `GEMINI_API_KEY` is not configured):**
+```json
+{
+  "detail": "GEMINI_API_KEY is not configured. Copy .env.example to .env and add your Gemini API key."
+}
+```
+
+## Running Tests
+
+All 35 unit and API tests use mocked Gemini responses and require **no API key**:
 
 ```powershell
 .\backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -t backend -v
 ```
-
-## Security Reminder
-
-Never hardcode or commit API keys or `.env` files to Git. `.gitignore` already excludes `.env` and `.env.*` files.

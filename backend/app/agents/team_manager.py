@@ -4,15 +4,15 @@ import re
 
 from app.agents.base import BasePlanner
 from app.agents.models import (
+    MAX_QUESTION_LENGTH,
+    MIN_QUESTION_LENGTH,
     AgentPlanningError,
     AgentRole,
     InvalidQuestionError,
     TeamPlan,
     WorkflowStep,
+    validate_question_text,
 )
-
-MIN_QUESTION_LENGTH = 3
-MAX_QUESTION_LENGTH = 2000
 
 _ROLE_KEYWORDS: dict[AgentRole, tuple[str, ...]] = {
     AgentRole.REVIEWER: (
@@ -185,24 +185,7 @@ class TeamManagerAgent:
 
     def validate_question(self, question: str) -> str:
         """Validate and normalize a user's research or study question."""
-        if not isinstance(question, str):
-            raise InvalidQuestionError("Question must be a text string.")
-
-        normalized = " ".join(question.split())
-        if not normalized:
-            raise InvalidQuestionError("Question cannot be empty.")
-
-        if len(normalized) < MIN_QUESTION_LENGTH or not any(ch.isalnum() for ch in normalized):
-            raise InvalidQuestionError(
-                f"Please enter a meaningful question with at least {MIN_QUESTION_LENGTH} characters."
-            )
-
-        if len(normalized) > MAX_QUESTION_LENGTH:
-            raise InvalidQuestionError(
-                f"Question is too long. Please keep it under {MAX_QUESTION_LENGTH} characters."
-            )
-
-        return normalized
+        return validate_question_text(question)
 
     def identify_specialist(self, question: str) -> AgentRole:
         """Return the primary specialist agent needed for the given question."""

@@ -1,12 +1,13 @@
-"""Interfaces for planners and future specialist agents.
+"""Interfaces for planners, research providers, and specialist agents.
 
-Keeping these interfaces separate makes it easy to swap the local rule-based
-logic for the Gemini API later without changing TeamManagerAgent or FastAPI routes.
+Keeping these interfaces separate makes it easy to swap implementations (such
+as rule-based vs Gemini, or mocked providers in unit tests) without changing
+TeamManagerAgent, ResearchAgent, or FastAPI routes.
 """
 
 from typing import Protocol, runtime_checkable
 
-from app.agents.models import AgentRole, TeamPlan
+from app.agents.models import AgentRole, ResearchReport, TeamPlan
 
 
 @runtime_checkable
@@ -19,8 +20,17 @@ class BasePlanner(Protocol):
 
 
 @runtime_checkable
+class BaseResearchProvider(Protocol):
+    """Contract for generating a structured ResearchReport from a question."""
+
+    def generate_research(self, question: str, context: str = "") -> ResearchReport:
+        """Research a validated question and return a structured report."""
+        ...
+
+
+@runtime_checkable
 class BaseSpecialistAgent(Protocol):
-    """Contract for future specialist agents (Research, Writer, Reviewer)."""
+    """Contract for specialist agents (Research, Writer, Reviewer)."""
 
     role: AgentRole
     description: str
