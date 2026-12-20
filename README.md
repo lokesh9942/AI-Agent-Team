@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 3 — Research Agent & Gemini Interactions API Integration**
-> The backend now includes a modular **Research Agent** powered by Google's official `google-genai` SDK (Interactions API + Pydantic structured JSON output), secure `.env` configuration, and a `POST /research` endpoint alongside `GET /health` and `POST /plan`.
+> **Current Stage: Day 4 — Modular Writer Agent (Markdown Study Notes)**
+> The backend now includes a modular **Writer Agent** (`WriterAgent`) that transforms structured `ResearchReport` data into clear **summary** or **detailed** Markdown study notes and follows the `BaseSpecialistAgent` contract, alongside the Day 1–3 FastAPI endpoints (`/health`, `/plan`, `/research`).
 
 ## Planned Tech Stack
 
@@ -36,17 +36,19 @@ AI-Agent-Team2/
 │   │   │   └── research.py         # POST /research endpoint (Research Agent)
 │   │   └── agents/
 │   │       ├── __init__.py
-│   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseSpecialistAgent
+│   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseWriterProvider, BaseSpecialistAgent
 │   │       ├── models.py           # Data models, shared validation, custom exceptions
 │   │       ├── team_manager.py     # RuleBasedPlanner and TeamManagerAgent
-│   │       └── research_agent.py   # Modular ResearchAgent producing structured reports
+│   │       ├── research_agent.py   # Modular ResearchAgent producing structured reports
+│   │       └── writer_agent.py     # Modular WriterAgent generating Markdown study notes
 │   ├── tests/
 │   │   ├── __init__.py
 │   │   ├── test_config.py          # Environment & secret-safety unit tests
 │   │   ├── test_team_manager.py    # Team Manager unit tests
 │   │   ├── test_plan_api.py        # Integration tests for /health and /plan
 │   │   ├── test_research_agent.py  # Mocked Gemini & ResearchAgent unit tests
-│   │   └── test_research_api.py    # Integration tests for /research, /plan, and /health
+│   │   ├── test_research_api.py    # Integration tests for /research, /plan, and /health
+│   │   └── test_writer_agent.py    # Mocked WriterAgent unit tests (summary & detailed)
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -146,9 +148,25 @@ Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
 }
 ```
 
+## Writer Agent (Day 4)
+
+`WriterAgent` (in `backend/app/agents/writer_agent.py`) converts structured `ResearchReport` output from `ResearchAgent` into organized Markdown study notes:
+
+- **Summary mode (`WritingStyle.SUMMARY` / `"summary"`):** Produces quick revision notes with condensed bullet takeaways per section.
+- **Detailed mode (`WritingStyle.DETAILED` / `"detailed"`):** Produces a full study guide with beginner-friendly explanatory paragraphs, all key points, review takeaways, and a conclusion.
+- **`BaseSpecialistAgent` support (`writer.run(task, context)`):** Accepts Markdown or plain-text research output from the Research Agent during multi-agent workflows.
+
+```python
+from app.agents import WriterAgent, WritingStyle
+
+writer = WriterAgent()
+notes = writer.write_notes(research_report, style=WritingStyle.SUMMARY)
+print(notes.to_markdown())
+```
+
 ## Running Tests
 
-All 35 unit and API tests use mocked Gemini responses and require **no API key**:
+All unit and API tests use mocked data/responses and require **no API key**:
 
 ```powershell
 .\backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -t backend -v

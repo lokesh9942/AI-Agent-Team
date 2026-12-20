@@ -7,7 +7,13 @@ TeamManagerAgent, ResearchAgent, or FastAPI routes.
 
 from typing import Protocol, runtime_checkable
 
-from app.agents.models import AgentRole, ResearchReport, TeamPlan
+from app.agents.models import (
+    AgentRole,
+    ResearchReport,
+    StudyNotes,
+    TeamPlan,
+    WritingStyle,
+)
 
 
 @runtime_checkable
@@ -25,6 +31,20 @@ class BaseResearchProvider(Protocol):
 
     def generate_research(self, question: str, context: str = "") -> ResearchReport:
         """Research a validated question and return a structured report."""
+        ...
+
+
+@runtime_checkable
+class BaseWriterProvider(Protocol):
+    """Contract for converting a ResearchReport into structured study notes."""
+
+    def generate_study_notes(
+        self,
+        report: ResearchReport,
+        style: WritingStyle = WritingStyle.DETAILED,
+        instructions: str = "",
+    ) -> StudyNotes:
+        """Turn a validated ResearchReport into structured StudyNotes."""
         ...
 
 

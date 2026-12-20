@@ -43,6 +43,29 @@ class ResearchGenerationError(ResearchAgentError):
     """Raised when generating or parsing a structured research report fails."""
 
 
+class WritingStyle(str, Enum):
+    """Supported output styles for the Writer Agent."""
+
+    SUMMARY = "summary"
+    DETAILED = "detailed"
+
+
+class WriterAgentError(Exception):
+    """Base exception for errors raised by the Writer Agent."""
+
+
+class InvalidReportError(WriterAgentError):
+    """Raised when the input ResearchReport or research context is missing or invalid."""
+
+
+class InvalidWritingStyleError(WriterAgentError, ValueError):
+    """Raised when an unsupported writing style is requested."""
+
+
+class WritingGenerationError(WriterAgentError):
+    """Raised when generating or formatting study notes fails unexpectedly."""
+
+
 def validate_question_text(question: str, max_length: int = MAX_QUESTION_LENGTH) -> str:
     """Validate and normalize a user's research or study question."""
     if not isinstance(question, str):
@@ -122,3 +145,32 @@ class ResearchReport:
             lines.append("")
         lines.extend(["## Conclusion", self.conclusion])
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class StudySection:
+    """One organized section inside study notes produced by the Writer Agent."""
+
+    heading: str
+    summary: str
+    key_points: list[str]
+    detailed_explanation: str = ""
+
+
+@dataclass(frozen=True)
+class StudyNotes:
+    """Structured study notes generated from a ResearchReport."""
+
+    question: str
+    title: str
+    style: WritingStyle
+    overview: str
+    sections: list[StudySection]
+    takeaways: list[str]
+    conclusion: str
+    markdown: str
+    mode: str = "local_structured"
+
+    def to_markdown(self) -> str:
+        """Return the formatted Markdown study notes."""
+        return self.markdown
