@@ -2,12 +2,13 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 8 — Hardened Gemini AI Integration & Response Quality**
-> Improved `GeminiResearchProvider` and `Settings` with clearer academic prompts, configurable model parameters (`GEMINI_MODEL`, `GEMINI_MAX_OUTPUT_TOKENS`, `GEMINI_THINKING_LEVEL`), safe timeouts (`GEMINI_TIMEOUT_SECONDS`), exponential-backoff retries on transient errors (`GEMINI_MAX_RETRIES`), secret redaction, and stricter structured JSON validation.
+> **Current Stage: Day 9 — Real Web Search in the Research Agent**
+> Added a modular `BaseSearchProvider` protocol and `TavilySearchProvider` (`backend/app/services/web_search.py`) so `ResearchAgent` retrieves real web sources (titles, original URLs, and snippets), validates and deduplicates links without inventing citations, passes snippets to Gemini for structured summarization, and exposes source metadata in `POST /research` and `POST /workflow`.
 
 ## Planned Tech Stack
 
-- **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`)
+- **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`), Python `urllib.request`
+- **Web Search Provider:** Tavily Search REST API (`POST https://api.tavily.com/search`) via `BaseSearchProvider`
 - **Frontend (later):** React.js, Tailwind CSS
 - **Storage & Vector DB (later):** SQLite, ChromaDB
 - **AI Provider:** Google Gemini API (`gemini-4-hydrogen` default, configurable via `GEMINI_MODEL`)
@@ -29,7 +30,8 @@ AI-Agent-Team2/
 │   │   │   └── config.py           # Secure .env loader and Settings dataclass
 │   │   ├── services/
 │   │   │   ├── __init__.py
-│   │   │   └── gemini_client.py    # Official google-genai Interactions API wrapper
+│   │   │   ├── gemini_client.py    # Official google-genai Interactions API wrapper
+│   │   │   └── web_search.py       # TavilySearchProvider + URL validation & deduplication
 │   │   ├── api/
 │   │   │   ├── __init__.py
 │   │   │   ├── plan.py             # POST /plan endpoint (Team Manager)
@@ -56,7 +58,8 @@ AI-Agent-Team2/
 │   │   ├── test_orchestrator.py        # Mocked MultiAgentOrchestrator pipeline & loop tests
 │   │   ├── test_workflow_api.py        # Integration tests for /workflow and existing endpoints
 │   │   ├── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
-│   │   └── test_gemini_integration.py  # Day 8 mocked Gemini retries, timeouts, and validation tests
+│   │   ├── test_gemini_integration.py  # Day 8 mocked Gemini retries, timeouts, and validation tests
+│   │   └── test_web_search.py          # Day 9 mocked Tavily search, URL checks, and API tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -89,10 +92,18 @@ pip install -r requirements.txt
    GEMINI_RETRY_DELAY_SECONDS=0.5
    GEMINI_MAX_OUTPUT_TOKENS=2048
    GEMINI_THINKING_LEVEL=medium
+
+   # Optional Day 9 Web Search (Tavily)
+   TAVILY_API_KEY=your_tavily_api_key_here
+   WEB_SEARCH_PROVIDER=tavily
+   WEB_SEARCH_MAX_RESULTS=5
+   WEB_SEARCH_TIMEOUT_SECONDS=15
+   WEB_SEARCH_DEPTH=basic
    ```
 3. Never commit `.env` to Git—`.gitignore` already blocks `.env` and `.env.*`.
+4. To enable live web search, get a free Tavily API key from [Tavily](https://app.tavily.com/) and replace `your_tavily_api_key_here`.
 
-#### Configurable Gemini Settings (Day 8)
+#### Configurable Gemini & Web Search Settings (Day 8–9)
 
 | Variable | Default | Allowed Range / Values | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -102,8 +113,13 @@ pip install -r requirements.txt
 | `GEMINI_RETRY_DELAY_SECONDS` | `0.5` | `0.0` – `10.0` | Base delay for exponential retry backoff (`delay * 2^attempt`) |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `2048` | `256` – `16384` | Token limit for model thinking + JSON output |
 | `GEMINI_THINKING_LEVEL` | `medium` | `minimal`, `low`, `medium`, `high`, `xhigh` | Reasoning effort for Interactions API |
+| `TAVILY_API_KEY` | `None` (unset) | Valid Tavily key (`tvly-...`) | Enables automatic live web search (`Authorization: Bearer ...`) |
+| `WEB_SEARCH_PROVIDER` | `tavily` | `tavily` | Search backend used by `ResearchAgent` |
+| `WEB_SEARCH_MAX_RESULTS` | `5` | `1` – `10` | Maximum search sources retrieved per question |
+| `WEB_SEARCH_TIMEOUT_SECONDS` | `15.0` | `1.0` – `60.0` | Timeout in seconds for web search HTTP requests |
+| `WEB_SEARCH_DEPTH` | `basic` | `basic`, `advanced` | Tavily search depth preset |
 
-> **Without an API key:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. Calling `POST /research` without a valid key returns `HTTP 503` with setup instructions instead of generating fake research.
+> **Without API keys:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. If `TAVILY_API_KEY` is omitted and `use_web_search` is left `null`, `POST /research` runs with Gemini general knowledge (`web_search_used: false`). Explicitly requesting `"use_web_search": true` without `TAVILY_API_KEY`, or calling `POST /research` without `GEMINI_API_KEY`, returns `HTTP 503` instead of inventing fake results.
 
 ### 3. Start the FastAPI Server
 
@@ -134,11 +150,13 @@ Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
 ```json
 {
   "question": "How does photosynthesis convert sunlight into chemical energy?",
-  "context": ""
+  "context": "",
+  "use_web_search": true,
+  "max_search_results": 3
 }
 ```
 
-**Success Response (`HTTP 200` when `GEMINI_API_KEY` is configured):**
+**Success Response (`HTTP 200` when `GEMINI_API_KEY` and `TAVILY_API_KEY` are configured):**
 ```json
 {
   "question": "How does photosynthesis convert sunlight into chemical energy?",
@@ -162,16 +180,36 @@ Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
   ],
   "conclusion": "Photosynthesis transforms light energy into stored chemical bonds inside glucose.",
   "mode": "gemini",
-  "model": "gemini-4-hydrogen"
+  "model": "gemini-4-hydrogen",
+  "sources": [
+    {
+      "title": "Photosynthesis Overview — OpenStax Biology",
+      "url": "https://openstax.org/books/biology-2e/pages/8-1-overview-of-photosynthesis",
+      "description": "Sunlight provides the energy plants use to synthesize carbohydrates from carbon dioxide and water.",
+      "provider": "tavily"
+    }
+  ],
+  "knowledge_basis": "web_search_and_gemini",
+  "web_search_used": true,
+  "sources_opened_verified": false,
+  "source_verification_note": "Web search retrieved source titles, URLs, and short snippets only; source web pages were not opened or independently fact-checked."
 }
 ```
 
-**Missing Key Response (`HTTP 503` when `GEMINI_API_KEY` is not configured):**
-```json
-{
-  "detail": "GEMINI_API_KEY is not configured. Copy .env.example to .env and add your Gemini API key."
-}
-```
+**Error Responses:**
+- `HTTP 503` when `GEMINI_API_KEY` is missing, `TAVILY_API_KEY` is missing while `"use_web_search": true`, or the configured Gemini model is unavailable.
+- `HTTP 504` when the web search request times out.
+- `HTTP 502` when Tavily returns an HTTP/network/JSON error or Gemini report generation fails.
+
+## Web Search Architecture & Limitations (Day 9)
+
+1. **`TavilySearchProvider` (`backend/app/services/web_search.py`):** Sends a `POST` request to `https://api.tavily.com/search` using `Authorization: Bearer <TAVILY_API_KEY>` (stdlib `urllib.request`, no extra packages added).
+2. **Source Validation & Deduplication (`validate_and_deduplicate_sources`):** Drops malformed/non-HTTP(S) URLs, removes duplicates by normalized host/path/query, and **preserves each first valid original URL verbatim**.
+3. **Anti-Hallucination Grounding:** Retrieved titles, URLs, and short snippets are sent to Gemini with instructions to distinguish snippet facts from general AI knowledge and never invent URLs. `ResearchAgent` also attaches and cross-checks validated `ResearchSource` objects in Python, rejecting any unretrieved URLs.
+4. **Honest Limitations:**
+   - **Snippet-only retrieval:** `sources_opened_verified` is always `false`—the backend does not open external web pages or verify primary claims inside linked sites.
+   - **Third-party search dependency & quota:** Live web search depends on an external Tavily API key, network connectivity, and Tavily plan rate limits.
+   - **Automatic vs. explicit search:** If `use_web_search` is omitted (`null`), `ResearchAgent` searches automatically only when `TAVILY_API_KEY` is set in `.env`. Pass `"use_web_search": false` to bypass search cleanly or `"use_web_search": true` to require it.
 
 ## Writer Agent (Day 4)
 

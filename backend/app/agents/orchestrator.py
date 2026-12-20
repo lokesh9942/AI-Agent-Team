@@ -1,22 +1,27 @@
 """Central Multi-Agent Orchestrator with dynamic workflow routing, progress tracking, and recovery."""
 
+import inspect
 import re
 from collections.abc import Callable
 
 from app.agents.models import (
     DEFAULT_VERIFICATION_DISCLAIMER,
     AgentRole,
+    EmptySearchResultsError,
     InvalidQuestionError,
     InvalidWorkflowTypeError,
     InvalidWritingStyleError,
     MissingAPIKeyError,
+    MissingSearchAPIKeyError,
     ModelUnavailableError,
     ResearchReport,
     ReviewReport,
+    SearchTimeoutError,
     StageStatus,
     StudyNotes,
     TaskType,
     TeamPlan,
+    WebSearchError,
     WorkflowFinalOutput,
     WorkflowProgress,
     WorkflowResult,
@@ -101,6 +106,26 @@ def _classify_research_error(exc: Exception) -> tuple[str, str]:
         return (
             "missing_api_key",
             "Add a valid GEMINI_API_KEY to .env and retry the workflow.",
+        )
+    if isinstance(exc, MissingSearchAPIKeyError):
+        return (
+            "missing_search_api_key",
+            "Add a valid TAVILY_API_KEY to .env or disable web search and retry.",
+        )
+    if isinstance(exc, SearchTimeoutError):
+        return (
+            "search_timeout",
+            "Web search timed out. Check network connectivity or increase WEB_SEARCH_TIMEOUT_SECONDS.",
+        )
+    if isinstance(exc, EmptySearchResultsError):
+        return (
+            "empty_search_results",
+            "Web search returned no usable sources. Try rephrasing the question.",
+        )
+    if isinstance(exc, WebSearchError):
+        return (
+            "web_search_failed",
+            "Check TAVILY_API_KEY and network connectivity, then retry.",
         )
     if isinstance(exc, ModelUnavailableError):
         return (
@@ -306,6 +331,7 @@ class MultiAgentOrchestrator:
         max_revisions: int = DEFAULT_MAX_REVISIONS,
         min_quality_score: int = DEFAULT_MIN_QUALITY_SCORE,
         recover_on_error: bool = False,
+        use_web_search: bool | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> WorkflowResult:
         """Execute a dynamic, intelligently routed multi-agent workflow."""
@@ -425,10 +451,21 @@ class MultiAgentOrchestrator:
                 f"Research key concepts for: {team_plan.question}",
             )
             try:
-                research_report = self.research_agent.research(
-                    team_plan.question,
-                    context=f"Task type: {active_task_type.value}. Task: {research_task}",
-                )
+                research_context = f"Task type: {active_task_type.value}. Task: {research_task}"
+                if (
+                    use_web_search is not None
+                    and "use_web_search" in inspect.signature(self.research_agent.research).parameters
+                ):
+                    research_report = self.research_agent.research(
+                        team_plan.question,
+                        context=research_context,
+                        use_web_search=use_web_search,
+                    )
+                else:
+                    research_report = self.research_agent.research(
+                        team_plan.question,
+                        context=research_context,
+                    )
             except Exception as exc:
                 err_msg = str(exc) or "Research Agent failed to generate a report."
                 err_code, recovery_hint = _classify_research_error(exc)
@@ -459,9 +496,14 @@ class MultiAgentOrchestrator:
                     error_code=err_code,
                 )
 
+            source_summary = (
+                f", sources={len(research_report.sources)}, web_search={research_report.web_search_used}"
+                if research_report.web_search_used
+                else ""
+            )
             res_detail = (
                 f"Generated structured report '{research_report.title}' "
-                f"({len(research_report.sections)} sections, model={research_report.model})."
+                f"({len(research_report.sections)} sections, model={research_report.model}{source_summary})."
             )
             tracker.emit("research", StageStatus.COMPLETED, res_detail, mark_completed=True)
 

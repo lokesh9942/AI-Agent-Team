@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 from app.agents.models import (
     AgentRole,
     ResearchReport,
+    ResearchSource,
     ReviewReport,
     StudyNotes,
     TeamPlan,
@@ -23,6 +24,15 @@ class BasePlanner(Protocol):
 
     def plan(self, question: str) -> TeamPlan:
         """Analyze a validated question and return a multi-agent workflow plan."""
+        ...
+
+
+@runtime_checkable
+class BaseSearchProvider(Protocol):
+    """Contract for retrieving validated web sources for a research query."""
+
+    def search(self, query: str, max_results: int | None = None) -> list[ResearchSource]:
+        """Search the web and return validated, deduplicated source references."""
         ...
 
 

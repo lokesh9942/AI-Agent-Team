@@ -17,6 +17,7 @@ from app.agents.models import (
     ResearchGenerationError,
     ResearchReport,
     ResearchSection,
+    ResearchSource,
 )
 from app.core.config import Settings, get_settings
 
@@ -31,9 +32,12 @@ RESEARCH_SYSTEM_INSTRUCTION = (
     "filler like 'etc.' or 'and stuff', and briefly define technical terms when helpful.\n"
     "4. Write a concise 'conclusion' synthesizing the core takeaways without repeating "
     "'request_summary' word-for-word.\n"
-    "5. Do not invent fake citations, URLs, or unverified statistics; if a topic involves "
+    "5. When retrieved web search snippets are provided, ground your report in those snippets "
+    "and distinguish facts supported by retrieved sources from general AI background knowledge.\n"
+    "6. Do not invent fake citations, URLs, or unverified statistics; do not claim that "
+    "source web pages were opened or independently fact-checked. If a topic involves "
     "uncertainty or debate, note it honestly.\n"
-    "6. Return ONLY valid JSON matching the requested schema."
+    "7. Return ONLY valid JSON matching the requested schema."
 )
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
@@ -252,7 +256,13 @@ class GeminiResearchProvider:
                 f"Configured Gemini model '{self.model}' returned no model metadata."
             )
 
-    def _build_prompt(self, question: str, context: str = "") -> str:
+    def _build_prompt(
+        self,
+        question: str,
+        context: str = "",
+        sources: list[ResearchSource] | None = None,
+        web_search_used: bool = False,
+    ) -> str:
         """Build a clear, structured prompt for the Gemini Interactions API."""
         parts = [
             "Task: Produce a structured, beginner-friendly research report.",
@@ -260,6 +270,37 @@ class GeminiResearchProvider:
         ]
         if context:
             parts.append(f"Workflow Context:\n{context}")
+        if sources:
+            source_lines = [
+                "Retrieved Web Search Sources (titles, URLs, and snippets only; pages were not opened):"
+            ]
+            for index, source in enumerate(sources, start=1):
+                snippet = source.description or "No description snippet returned."
+                source_lines.append(
+                    f"[Source {index}] Title: {source.title}\n"
+                    f"URL: {source.url}\n"
+                    f"Snippet: {snippet}"
+                )
+            source_lines.append(
+                "Grounding Instructions: Base your report primarily on these retrieved snippets. "
+                "You may reference sources by title or [Source N] if helpful, and if you add extra "
+                "explanation from general AI knowledge, state clearly that it comes from general AI "
+                "knowledge rather than the retrieved snippets. Never invent or alter any URL."
+            )
+            parts.append("\n\n".join(source_lines))
+        elif web_search_used:
+            parts.append(
+                "Web Search Note:\n"
+                "Live web search ran but returned 0 valid sources. Generate the report from general "
+                "AI knowledge only, note the lack of retrieved web sources honestly, and do NOT "
+                "invent any URLs or citations."
+            )
+        else:
+            parts.append(
+                "Knowledge Source Note:\n"
+                "No live web search results were provided. Generate the report from general AI "
+                "knowledge without inventing external URLs or citations."
+            )
         parts.append(
             "Output Requirements:\n"
             "- Provide a clear, specific 'title'.\n"
@@ -288,7 +329,14 @@ class GeminiResearchProvider:
             "Gemini returned an empty response instead of a structured report."
         )
 
-    def _parse_and_validate_output(self, question: str, raw_output: str) -> ResearchReport:
+    def _parse_and_validate_output(
+        self,
+        question: str,
+        raw_output: str,
+        *,
+        sources: list[ResearchSource] | None = None,
+        web_search_used: bool = False,
+    ) -> ResearchReport:
         """Parse JSON output with Pydantic and enforce non-empty, non-duplicate sections."""
         cleaned_json = _strip_json_code_fence(raw_output)
         if not cleaned_json:
@@ -331,6 +379,25 @@ class GeminiResearchProvider:
                 )
             validated_sections.append(ResearchSection(heading=heading, key_points=cleaned_points))
 
+        validated_sources = list(sources) if sources else []
+        if validated_sources:
+            knowledge_basis = "web_search_and_gemini"
+            verification_note = (
+                "Web search retrieved source titles, URLs, and short snippets only; "
+                "source web pages were not opened or independently fact-checked."
+            )
+        elif web_search_used:
+            knowledge_basis = "gemini_general_knowledge"
+            verification_note = (
+                "Web search returned no valid sources; report was generated from "
+                "Gemini general AI knowledge without retrieved web citations."
+            )
+        else:
+            knowledge_basis = "gemini_general_knowledge"
+            verification_note = (
+                "Generated from Gemini general AI knowledge without live web search."
+            )
+
         return ResearchReport(
             question=question,
             title=title,
@@ -339,9 +406,21 @@ class GeminiResearchProvider:
             conclusion=conclusion,
             mode=self.mode,
             model=self.model,
+            sources=validated_sources,
+            knowledge_basis=knowledge_basis,
+            web_search_used=web_search_used,
+            sources_opened_verified=False,
+            source_verification_note=verification_note,
         )
 
-    def generate_research(self, question: str, context: str = "") -> ResearchReport:
+    def generate_research(
+        self,
+        question: str,
+        context: str = "",
+        *,
+        sources: list[ResearchSource] | None = None,
+        web_search_used: bool = False,
+    ) -> ResearchReport:
         """Verify model availability, call Gemini Interactions API with retries, and validate JSON."""
         client = self._build_client()
         try:
@@ -350,7 +429,12 @@ class GeminiResearchProvider:
             request_kwargs: dict[str, Any] = {
                 "model": self.model,
                 "system_instruction": RESEARCH_SYSTEM_INSTRUCTION,
-                "input": self._build_prompt(question, context=context),
+                "input": self._build_prompt(
+                    question,
+                    context=context,
+                    sources=sources,
+                    web_search_used=web_search_used,
+                ),
                 "generation_config": {
                     "max_output_tokens": self._settings.gemini_max_output_tokens,
                     "thinking_level": self._settings.gemini_thinking_level,
@@ -371,7 +455,12 @@ class GeminiResearchProvider:
                 raise self._map_sdk_error(exc, during_model_check=False) from exc
 
             raw_output = self._extract_raw_output_text(interaction)
-            return self._parse_and_validate_output(question, raw_output)
+            return self._parse_and_validate_output(
+                question,
+                raw_output,
+                sources=sources,
+                web_search_used=web_search_used,
+            )
         finally:
             close_fn = getattr(client, "close", None)
             if callable(close_fn):

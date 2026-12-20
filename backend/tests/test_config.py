@@ -18,6 +18,10 @@ from app.core.config import (  # noqa: E402
     DEFAULT_GEMINI_RETRY_DELAY_SECONDS,
     DEFAULT_GEMINI_THINKING_LEVEL,
     DEFAULT_GEMINI_TIMEOUT_SECONDS,
+    DEFAULT_WEB_SEARCH_DEPTH,
+    DEFAULT_WEB_SEARCH_MAX_RESULTS,
+    DEFAULT_WEB_SEARCH_PROVIDER,
+    DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
     ConfigurationError,
     Settings,
     get_settings,
@@ -119,6 +123,53 @@ class TestConfig(unittest.TestCase):
             {"GEMINI_THINKING_LEVEL": "ultra_mega"},
         ]
         for bad_env in bad_cases:
+            with self.subTest(bad_env=bad_env):
+                with patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaises(ConfigurationError):
+                        get_settings(env_paths=())
+
+    def test_loads_and_validates_web_search_settings_safely(self) -> None:
+        tavily_secret = "tvly-secret-test-key-do-not-leak"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                f"TAVILY_API_KEY={tavily_secret}\n"
+                "WEB_SEARCH_PROVIDER=tavily\n"
+                "WEB_SEARCH_MAX_RESULTS=7\n"
+                "WEB_SEARCH_TIMEOUT_SECONDS=20.5\n"
+                "WEB_SEARCH_DEPTH=ADVANCED\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = get_settings(env_paths=(env_path,))
+
+        self.assertEqual(settings.tavily_api_key, tavily_secret)
+        self.assertTrue(settings.has_search_api_key)
+        self.assertEqual(settings.search_api_key_status, "configured")
+        self.assertEqual(settings.web_search_provider, "tavily")
+        self.assertEqual(settings.web_search_max_results, 7)
+        self.assertEqual(settings.web_search_timeout_seconds, 20.5)
+        self.assertEqual(settings.web_search_depth, "advanced")
+        self.assertNotIn(tavily_secret, repr(settings))
+
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "your_tavily_api_key_here"}, clear=True):
+            placeholder = get_settings(env_paths=())
+        self.assertIsNone(placeholder.tavily_api_key)
+        self.assertFalse(placeholder.has_search_api_key)
+        self.assertEqual(placeholder.web_search_provider, DEFAULT_WEB_SEARCH_PROVIDER)
+        self.assertEqual(placeholder.web_search_max_results, DEFAULT_WEB_SEARCH_MAX_RESULTS)
+        self.assertEqual(
+            placeholder.web_search_timeout_seconds, DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
+        )
+        self.assertEqual(placeholder.web_search_depth, DEFAULT_WEB_SEARCH_DEPTH)
+
+        for bad_env in (
+            {"WEB_SEARCH_PROVIDER": "bing"},
+            {"WEB_SEARCH_MAX_RESULTS": "0"},
+            {"WEB_SEARCH_MAX_RESULTS": "25"},
+            {"WEB_SEARCH_TIMEOUT_SECONDS": "0.1"},
+            {"WEB_SEARCH_DEPTH": "deep"},
+        ):
             with self.subTest(bad_env=bad_env):
                 with patch.dict(os.environ, bad_env, clear=True):
                     with self.assertRaises(ConfigurationError):

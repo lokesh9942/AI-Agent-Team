@@ -18,6 +18,14 @@ DEFAULT_GEMINI_THINKING_LEVEL = "medium"
 
 VALID_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
+DEFAULT_WEB_SEARCH_PROVIDER = "tavily"
+VALID_WEB_SEARCH_PROVIDERS: tuple[str, ...] = ("tavily",)
+DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
+DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 15.0
+DEFAULT_WEB_SEARCH_DEPTH = "basic"
+VALID_WEB_SEARCH_DEPTHS: tuple[str, ...] = ("basic", "advanced")
+
+
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ROOT_DIR = _BACKEND_DIR.parent
 _DEFAULT_ENV_PATHS: tuple[Path, ...] = (_BACKEND_DIR / ".env", _ROOT_DIR / ".env")
@@ -25,6 +33,7 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
         "",
         "your_gemini_api_key_here",
+        "your_tavily_api_key_here",
         "your_api_key_here",
         "replace_me",
     }
@@ -126,6 +135,23 @@ def _parse_thinking_level(raw_value: str | None) -> str:
     return normalized
 
 
+def _parse_choice_setting(
+    name: str,
+    raw_value: str | None,
+    default: str,
+    valid_choices: tuple[str, ...],
+) -> str:
+    """Validate an enumerated string configuration value."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    normalized = raw_value.strip().lower()
+    if normalized not in valid_choices:
+        allowed = ", ".join(valid_choices)
+        raise ConfigurationError(f"{name} must be one of: {allowed}.")
+    return normalized
+
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings with secret-safe representation."""
@@ -137,6 +163,11 @@ class Settings:
     gemini_retry_delay_seconds: float = DEFAULT_GEMINI_RETRY_DELAY_SECONDS
     gemini_max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS
     gemini_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL
+    tavily_api_key: str | None = field(default=None, repr=False)
+    web_search_provider: str = DEFAULT_WEB_SEARCH_PROVIDER
+    web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    web_search_timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
+    web_search_depth: str = DEFAULT_WEB_SEARCH_DEPTH
 
     def __post_init__(self) -> None:
         if not isinstance(self.gemini_model, str) or not self.gemini_model.strip():
@@ -152,6 +183,16 @@ class Settings:
         if self.gemini_thinking_level not in VALID_THINKING_LEVELS:
             allowed = ", ".join(VALID_THINKING_LEVELS)
             raise ConfigurationError(f"GEMINI_THINKING_LEVEL must be one of: {allowed}.")
+        if self.web_search_provider not in VALID_WEB_SEARCH_PROVIDERS:
+            allowed = ", ".join(VALID_WEB_SEARCH_PROVIDERS)
+            raise ConfigurationError(f"WEB_SEARCH_PROVIDER must be one of: {allowed}.")
+        if isinstance(self.web_search_max_results, bool) or not (1 <= self.web_search_max_results <= 10):
+            raise ConfigurationError("WEB_SEARCH_MAX_RESULTS must be between 1 and 10.")
+        if not (1.0 <= self.web_search_timeout_seconds <= 60.0):
+            raise ConfigurationError("WEB_SEARCH_TIMEOUT_SECONDS must be between 1.0 and 60.0.")
+        if self.web_search_depth not in VALID_WEB_SEARCH_DEPTHS:
+            allowed = ", ".join(VALID_WEB_SEARCH_DEPTHS)
+            raise ConfigurationError(f"WEB_SEARCH_DEPTH must be one of: {allowed}.")
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -159,9 +200,19 @@ class Settings:
         return bool(self.gemini_api_key)
 
     @property
+    def has_search_api_key(self) -> bool:
+        """Return True when a non-placeholder web search API key is configured."""
+        return bool(self.tavily_api_key)
+
+    @property
     def api_key_status(self) -> str:
         """Return a safe status string that never reveals the actual key."""
         return "configured" if self.has_gemini_api_key else "not_configured"
+
+    @property
+    def search_api_key_status(self) -> str:
+        """Return a safe status string for the web search key without revealing it."""
+        return "configured" if self.has_search_api_key else "not_configured"
 
     @property
     def timeout_ms(self) -> int:
@@ -221,6 +272,33 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
     thinking_level = _parse_thinking_level(
         _resolve_setting_value("GEMINI_THINKING_LEVEL", file_values)
     )
+    raw_tavily_key = _resolve_setting_value("TAVILY_API_KEY", file_values)
+    web_search_provider = _parse_choice_setting(
+        "WEB_SEARCH_PROVIDER",
+        _resolve_setting_value("WEB_SEARCH_PROVIDER", file_values),
+        DEFAULT_WEB_SEARCH_PROVIDER,
+        VALID_WEB_SEARCH_PROVIDERS,
+    )
+    web_search_max_results = _parse_int_setting(
+        "WEB_SEARCH_MAX_RESULTS",
+        _resolve_setting_value("WEB_SEARCH_MAX_RESULTS", file_values),
+        DEFAULT_WEB_SEARCH_MAX_RESULTS,
+        min_value=1,
+        max_value=10,
+    )
+    web_search_timeout_seconds = _parse_float_setting(
+        "WEB_SEARCH_TIMEOUT_SECONDS",
+        _resolve_setting_value("WEB_SEARCH_TIMEOUT_SECONDS", file_values),
+        DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+        min_value=1.0,
+        max_value=60.0,
+    )
+    web_search_depth = _parse_choice_setting(
+        "WEB_SEARCH_DEPTH",
+        _resolve_setting_value("WEB_SEARCH_DEPTH", file_values),
+        DEFAULT_WEB_SEARCH_DEPTH,
+        VALID_WEB_SEARCH_DEPTHS,
+    )
 
     return Settings(
         gemini_api_key=_normalize_api_key(raw_api_key),
@@ -230,4 +308,9 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
         gemini_retry_delay_seconds=retry_delay_seconds,
         gemini_max_output_tokens=max_output_tokens,
         gemini_thinking_level=thinking_level,
+        tavily_api_key=_normalize_api_key(raw_tavily_key),
+        web_search_provider=web_search_provider,
+        web_search_max_results=web_search_max_results,
+        web_search_timeout_seconds=web_search_timeout_seconds,
+        web_search_depth=web_search_depth,
     )

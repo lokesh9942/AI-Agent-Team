@@ -1,5 +1,7 @@
 """API route for running intelligent, dynamic multi-agent study and research workflows."""
 
+import inspect
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
@@ -16,7 +18,7 @@ from app.agents import (
     WritingStyle,
 )
 from app.api.plan import PlanResponse, WorkflowStepResponse
-from app.api.research import ResearchResponse, ResearchSectionResponse
+from app.api.research import ResearchResponse, build_research_response
 
 router = APIRouter(tags=["Workflow"])
 
@@ -66,6 +68,14 @@ class WorkflowRequest(BaseModel):
     recover_on_error: bool = Field(
         default=False,
         description="Attempt built-in fallback recovery on non-research stage errors.",
+    )
+    use_web_search: bool | None = Field(
+        default=None,
+        description=(
+            "Optional toggle for live web search in the Research stage. None uses auto mode "
+            "(runs search only when TAVILY_API_KEY is configured)."
+        ),
+        examples=[None],
     )
 
 
@@ -198,14 +208,21 @@ def run_multi_agent_workflow(
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
 ) -> WorkflowResponse:
     """Classify the request, select required agents, execute them with progress tracking, and return results."""
+    run_params = inspect.signature(orchestrator.run_workflow).parameters
+    run_kwargs = {
+        "workflow_type": payload.workflow_type,
+        "writing_style": payload.writing_style,
+        "auto_revise": payload.auto_revise,
+        "max_revisions": payload.max_revisions,
+        "min_quality_score": payload.min_quality_score,
+        "recover_on_error": payload.recover_on_error,
+    }
+    if "use_web_search" in run_params and payload.use_web_search is not None:
+        run_kwargs["use_web_search"] = payload.use_web_search
+
     result = orchestrator.run_workflow(
         payload.question,
-        workflow_type=payload.workflow_type,
-        writing_style=payload.writing_style,
-        auto_revise=payload.auto_revise,
-        max_revisions=payload.max_revisions,
-        min_quality_score=payload.min_quality_score,
-        recover_on_error=payload.recover_on_error,
+        **run_kwargs,
     )
 
     if result.error_code in ("invalid_question", "invalid_configuration"):
@@ -239,21 +256,7 @@ def run_multi_agent_workflow(
     )
 
     research_resp = (
-        ResearchResponse(
-            question=result.research_report.question,
-            title=result.research_report.title,
-            request_summary=result.research_report.request_summary,
-            sections=[
-                ResearchSectionResponse(
-                    heading=sec.heading,
-                    key_points=sec.key_points,
-                )
-                for sec in result.research_report.sections
-            ],
-            conclusion=result.research_report.conclusion,
-            mode=result.research_report.mode,
-            model=result.research_report.model,
-        )
+        build_research_response(result.research_report)
         if result.research_report is not None
         else None
     )
