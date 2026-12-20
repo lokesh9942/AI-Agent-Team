@@ -2,7 +2,7 @@
 
 from fastapi import FastAPI
 
-from app.api import plan_router, research_router
+from app.api import plan_router, research_router, workflow_router
 
 app = FastAPI(
     title="AI Agent Team – Smart Research & Study Assistant",
@@ -12,6 +12,7 @@ app = FastAPI(
 
 app.include_router(plan_router)
 app.include_router(research_router)
+app.include_router(workflow_router)
 
 
 @app.get("/", tags=["General"])

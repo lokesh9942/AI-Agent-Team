@@ -88,6 +88,15 @@ class ReviewGenerationError(ReviewerAgentError):
     """Raised when generating or validating a ReviewReport fails."""
 
 
+class StageStatus(str, Enum):
+    """Execution status of a single stage in the multi-agent workflow."""
+
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
 def validate_question_text(question: str, max_length: int = MAX_QUESTION_LENGTH) -> str:
     """Validate and normalize a user's research or study question."""
     if not isinstance(question, str):
@@ -286,3 +295,45 @@ class ReviewReport:
             lines.append("- No further structural improvements needed.")
 
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class WorkflowStageStatus:
+    """Tracks the outcome of one agent stage in the orchestrator pipeline."""
+
+    stage: str
+    agent_name: str
+    status: StageStatus
+    attempts: int = 0
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class WorkflowFinalOutput:
+    """Final study package produced at the end of a workflow run."""
+
+    title: str
+    markdown: str
+    quality_score: int | None
+    factual_accuracy_verified: bool = False
+    verification_disclaimer: str = DEFAULT_VERIFICATION_DISCLAIMER
+    ready_for_study: bool = False
+
+
+@dataclass(frozen=True)
+class WorkflowResult:
+    """Complete structured output and per-stage status returned by MultiAgentOrchestrator."""
+
+    question: str
+    execution_status: str
+    stages: list[WorkflowStageStatus]
+    team_plan: TeamPlan | None = None
+    research_report: ResearchReport | None = None
+    study_notes: StudyNotes | None = None
+    review_report: ReviewReport | None = None
+    final_output: WorkflowFinalOutput | None = None
+    revisions_performed: int = 0
+    revision_triggered: bool = False
+    error: str | None = None
+    error_stage: str | None = None
+    error_code: str | None = None

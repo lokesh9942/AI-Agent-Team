@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 5 — Modular Reviewer Agent (Quality Evaluation & Feedback)**
-> The backend now includes a deterministic **Reviewer Agent** (`ReviewerAgent`) that evaluates both `ResearchReport` and `StudyNotes` across **Clarity, Completeness, Relevance, Repetition, and Organization**, outputs a `0–100` score with strengths, weaknesses, and actionable suggestions, and integrates cleanly with the Team Manager, Research, and Writer agents alongside existing endpoints (`/health`, `/plan`, `/research`).
+> **Current Stage: Day 6 — Central Multi-Agent Orchestrator (`POST /workflow`)**
+> The backend now connects all four agents (**Team Manager → Research → Writer → Reviewer → Final Output**) through `MultiAgentOrchestrator` in `backend/app/agents/orchestrator.py` and exposes a `POST /workflow` endpoint with per-stage status tracking, graceful error handling, and bounded auto-revisions while keeping `/`, `/health`, `/plan`, and `/research` intact.
 
 ## Planned Tech Stack
 
@@ -23,7 +23,7 @@ AI-Agent-Team2/
 │   ├── .venv/                      # Isolated Python virtual environment (ignored by Git)
 │   ├── app/
 │   │   ├── __init__.py
-│   │   ├── main.py                 # FastAPI entry point (/, /health, /plan, /research)
+│   │   ├── main.py                 # FastAPI entry point (/, /health, /plan, /research, /workflow)
 │   │   ├── core/
 │   │   │   ├── __init__.py
 │   │   │   └── config.py           # Secure .env loader and Settings dataclass
@@ -33,15 +33,17 @@ AI-Agent-Team2/
 │   │   ├── api/
 │   │   │   ├── __init__.py
 │   │   │   ├── plan.py             # POST /plan endpoint (Team Manager)
-│   │   │   └── research.py         # POST /research endpoint (Research Agent)
+│   │   │   ├── research.py         # POST /research endpoint (Research Agent)
+│   │   │   └── workflow.py         # POST /workflow endpoint (Multi-Agent Orchestrator)
 │   │   └── agents/
 │   │       ├── __init__.py
 │   │       ├── base.py             # BasePlanner, BaseResearchProvider, BaseWriterProvider, BaseReviewerProvider, BaseSpecialistAgent
-│   │       ├── models.py           # Data models, shared validation, custom exceptions
+│   │       ├── models.py           # Data models, workflow statuses, shared validation, exceptions
 │   │       ├── team_manager.py     # RuleBasedPlanner and TeamManagerAgent
 │   │       ├── research_agent.py   # Modular ResearchAgent producing structured reports
 │   │       ├── writer_agent.py     # Modular WriterAgent generating Markdown study notes
-│   │       └── reviewer_agent.py   # Modular ReviewerAgent scoring quality & suggesting edits
+│   │       ├── reviewer_agent.py   # Modular ReviewerAgent scoring quality & suggesting edits
+│   │       └── orchestrator.py     # MultiAgentOrchestrator coordinating the 4-agent pipeline
 │   ├── tests/
 │   │   ├── __init__.py
 │   │   ├── test_config.py          # Environment & secret-safety unit tests
@@ -50,7 +52,9 @@ AI-Agent-Team2/
 │   │   ├── test_research_agent.py  # Mocked Gemini & ResearchAgent unit tests
 │   │   ├── test_research_api.py    # Integration tests for /research, /plan, and /health
 │   │   ├── test_writer_agent.py    # Mocked WriterAgent unit tests (summary & detailed)
-│   │   └── test_reviewer_agent.py  # Sample & mocked ReviewerAgent unit tests
+│   │   ├── test_reviewer_agent.py  # Sample & mocked ReviewerAgent unit tests
+│   │   ├── test_orchestrator.py    # Mocked MultiAgentOrchestrator pipeline & loop tests
+│   │   └── test_workflow_api.py    # Integration tests for /workflow and existing endpoints
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     └── README.md                   # Placeholder for the React + Tailwind CSS frontend
@@ -104,6 +108,7 @@ Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
 - `GET /health` — Check whether the backend is running.
 - `POST /plan` — Ask the Team Manager Agent to route a question and prepare a 3-agent workflow.
 - `POST /research` — Ask the Research Agent to generate a structured research report.
+- `POST /workflow` — Run the full 4-agent pipeline (`Team Manager → Research → Writer → Reviewer → Final Output`).
 
 ### Example: `POST /research`
 
@@ -190,6 +195,49 @@ review = reviewer.review(notes)
 print(f"Score: {review.quality_score}/100")
 print(review.to_markdown())
 ```
+
+## Multi-Agent Orchestrator (Day 6)
+
+`MultiAgentOrchestrator` (in `backend/app/agents/orchestrator.py`) coordinates all four agents using typed structured data (`TeamPlan` → `ResearchReport` → `StudyNotes` → `ReviewReport` → `WorkflowFinalOutput`) rather than converting everything to plain text between stages:
+
+```text
+User Question ─▶ Team Manager (TeamPlan)
+                      │
+                      ▼
+               Research Agent (ResearchReport)
+                      │
+                      ▼
+                Writer Agent (StudyNotes) ◀──┐
+                      │                      │ (auto_revise if important issues,
+                      ▼                      │  capped by max_revisions <= 3)
+               Reviewer Agent (ReviewReport) ┘
+                      │
+                      ▼
+                Final Output (Markdown + quality score + disclaimer)
+```
+
+- **Per-Stage Status Tracking:** Every stage (`team_manager`, `research`, `writer`, `reviewer`) records `completed`, `failed`, or `skipped`, attempt count, and a safe summary.
+- **Graceful Stage Error Handling:** Failures at any stage are captured in `WorkflowResult` (`execution_status`: `"completed"`, `"partial_failure"`, or `"failed"`) without crashing the API or generating fake research.
+- **Bounded Revision Loop:** Set `auto_revise=True` and `max_revisions` (`0–3`, default `1`) to regenerate study notes using reviewer feedback when important issues are found.
+
+### Example: `POST /workflow`
+
+**Request:**
+```json
+{
+  "question": "How does photosynthesis convert sunlight into chemical energy?",
+  "writing_style": "detailed",
+  "auto_revise": true,
+  "max_revisions": 1,
+  "min_quality_score": 80
+}
+```
+
+**Success Response (`HTTP 200` when `GEMINI_API_KEY` is configured):**
+Returns `execution_status: "completed"`, all 4 `stages`, plus `team_plan`, `research_report`, `study_notes`, `review_report`, and `final_output` (with `quality_score`, Markdown study notes, `factual_accuracy_verified: false`, and `verification_disclaimer`).
+
+**Missing API Key Response (`HTTP 200` graceful failure when `GEMINI_API_KEY` is not configured):**
+Returns `execution_status: "failed"`, `error_stage: "research"`, `error_code: "missing_api_key"`, `team_manager: completed`, `research: failed`, `writer: skipped`, `reviewer: skipped`, and `research_report: null` (never inventing fake research).
 
 ## Running Tests
 
