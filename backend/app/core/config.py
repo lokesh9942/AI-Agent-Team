@@ -28,6 +28,15 @@ VALID_WEB_SEARCH_DEPTHS: tuple[str, ...] = ("basic", "advanced")
 
 DEFAULT_DATABASE_URL = "sqlite:///./ai_agent_team.db"
 
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ROOT_DIR = _BACKEND_DIR.parent
 _DEFAULT_ENV_PATHS: tuple[Path, ...] = (_BACKEND_DIR / ".env", _ROOT_DIR / ".env")
@@ -187,6 +196,22 @@ def _resolve_sqlite_url(database_url: str) -> str:
     return database_url
 
 
+def _parse_cors_origins(raw_origins: str | None) -> tuple[str, ...]:
+    """Parse comma-separated CORS origins with safe localhost defaults."""
+    if raw_origins is None or not raw_origins.strip():
+        return DEFAULT_CORS_ORIGINS
+    origins = tuple(item.strip().rstrip("/") for item in raw_origins.split(",") if item.strip())
+    if not origins:
+        raise ConfigurationError("CORS_ORIGINS must include at least one valid origin.")
+    for origin in origins:
+        if origin == "*":
+            continue
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ConfigurationError(f"Invalid CORS origin: '{origin}'.")
+    return origins
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings with secret-safe representation."""
@@ -204,6 +229,7 @@ class Settings:
     web_search_timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
     web_search_depth: str = DEFAULT_WEB_SEARCH_DEPTH
     database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
+    cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
 
     def __post_init__(self) -> None:
         if not isinstance(self.gemini_model, str) or not self.gemini_model.strip():
@@ -230,6 +256,8 @@ class Settings:
             allowed = ", ".join(VALID_WEB_SEARCH_DEPTHS)
             raise ConfigurationError(f"WEB_SEARCH_DEPTH must be one of: {allowed}.")
         _validate_database_url(self.database_url)
+        if not self.cors_origins:
+            raise ConfigurationError("CORS_ORIGINS cannot be empty.")
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -348,6 +376,7 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
         VALID_WEB_SEARCH_DEPTHS,
     )
     database_url = _validate_database_url(_resolve_setting_value("DATABASE_URL", file_values))
+    cors_origins = _parse_cors_origins(_resolve_setting_value("CORS_ORIGINS", file_values))
 
     return Settings(
         gemini_api_key=_normalize_api_key(raw_api_key),
@@ -363,4 +392,5 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
         web_search_timeout_seconds=web_search_timeout_seconds,
         web_search_depth=web_search_depth,
         database_url=database_url,
+        cors_origins=cors_origins,
     )

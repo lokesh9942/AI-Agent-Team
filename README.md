@@ -2,14 +2,14 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 10 — Database and Conversation History**
-> Added a persistent SQLite + SQLAlchemy (`sqlalchemy==2.1.10`) database layer (`backend/app/db/`) that initializes tables automatically on FastAPI startup, stores deduplicated research history (`POST/GET/DELETE /history`) and multi-turn conversation messages in chronological order (`POST/GET/DELETE /conversations`), and integrates atomic persistence into `POST /research` and `POST /workflow`.
+> **Current Stage: Day 11 — React + TypeScript Frontend & Backend Integration**
+> Built a modern dark-theme React + TypeScript + Vite + Tailwind CSS + Lucide React interface inside `frontend/` with a collapsible sidebar, conversation & saved-report browsing, welcome workspace, multiline Enter-to-send composer, structured `ResearchReport` viewer with source citations, loading/error states, and FastAPI `CORSMiddleware` integration.
 
 ## Planned Tech Stack
 
 - **Backend:** Python, FastAPI, Uvicorn, Google Gen AI SDK (`google-genai`), SQLAlchemy (`sqlite` local database), Python `urllib.request`
 - **Web Search Provider:** Tavily Search REST API (`POST https://api.tavily.com/search`) via `BaseSearchProvider`
-- **Frontend (later):** React.js, Tailwind CSS
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS 4, Lucide React
 - **Vector DB (later):** ChromaDB
 - **AI Provider:** Google Gemini API (`gemini-4-hydrogen` default, configurable via `GEMINI_MODEL`)
 
@@ -71,7 +71,21 @@ AI-Agent-Team2/
 │   │   └── test_database.py            # Day 10 isolated SQLite history & conversation API tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
-    └── README.md                   # Placeholder for the React + Tailwind CSS frontend
+    ├── .env.example                # Optional VITE_API_BASE_URL setting
+    ├── README.md                   # Frontend setup and commands
+    ├── index.html
+    ├── package.json                # React, TypeScript, Vite, Tailwind, Lucide React
+    ├── vite.config.ts
+    └── src/
+        ├── App.tsx                 # Main layout, state coordination, API calls
+        ├── index.css               # Tailwind v4 dark theme styles
+        ├── types/api.ts            # Exact FastAPI Pydantic TypeScript interfaces
+        ├── services/api.ts         # Typed fetch client reading VITE_API_BASE_URL
+        └── components/
+            ├── Sidebar.tsx         # Brand header, collapse toggle, chats & saved reports
+            ├── ChatThread.tsx      # Welcome screen, messages, loading & error banners
+            ├── ResearchReportCard.tsx # Structured report, sources & workflow view
+            └── PromptInput.tsx     # Multiline composer, mode selector, Enter-to-send
 ```
 
 ## Setup Instructions
@@ -111,6 +125,9 @@ pip install -r requirements.txt
 
    # Day 10 Database configuration (SQLite + SQLAlchemy)
    DATABASE_URL=sqlite:///./ai_agent_team.db
+
+   # Day 11 CORS origins allowed to call the FastAPI backend
+   CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173
    ```
 3. Never commit `.env` to Git—`.gitignore` already blocks `.env` and `.env.*`.
 4. To enable live web search, get a free Tavily API key from [Tavily](https://app.tavily.com/) and replace `your_tavily_api_key_here`.
@@ -131,6 +148,7 @@ pip install -r requirements.txt
 | `WEB_SEARCH_TIMEOUT_SECONDS` | `15.0` | `1.0` – `60.0` | Timeout in seconds for web search HTTP requests |
 | `WEB_SEARCH_DEPTH` | `basic` | `basic`, `advanced` | Tavily search depth preset |
 | `DATABASE_URL` | `sqlite:///./ai_agent_team.db` | Valid SQLAlchemy URL | Local SQLite DB file (resolved under `backend/`) |
+| `CORS_ORIGINS` | `http://localhost:5173,...` | Comma-separated origins | Allowed browser origins for FastAPI CORS |
 
 > **Without API keys:** `GET /health` and `POST /plan` continue to work normally, and all automated tests run offline with mocks. If `TAVILY_API_KEY` is omitted and `use_web_search` is left `null`, `POST /research` runs with Gemini general knowledge (`web_search_used: false`). Explicitly requesting `"use_web_search": true` without `TAVILY_API_KEY`, or calling `POST /research` without `GEMINI_API_KEY`, returns `HTTP 503` instead of inventing fake results.
 
@@ -149,6 +167,24 @@ Or directly from the project root `d:\AI-Agent-Team2`:
 ```
 
 Open **http://127.0.0.1:8000/docs** in your browser to explore Swagger UI.
+
+### 4. Start the React Frontend (Day 11)
+
+In a second PowerShell window from `d:\AI-Agent-Team2\frontend`:
+
+```powershell
+# Install frontend dependencies once
+npm.cmd install
+
+# Optional: copy frontend/.env.example to frontend/.env if backend port differs
+copy .env.example .env
+
+# Start Vite dev server (http://127.0.0.1:5173)
+npm.cmd run dev
+
+# Build production bundle (dist/)
+npm.cmd run build
+```
 
 ## API Endpoints & Examples
 
@@ -423,6 +459,15 @@ GET /conversations/{conversation_id}/messages
 - **Local single-file SQLite default:** Best for local development and single-process study use; production multi-worker deployments would point `DATABASE_URL` to a client/server database (such as PostgreSQL).
 - **Schema migrations:** Tables are created automatically via `Base.metadata.create_all`; column-level schema changes on an existing database would later benefit from Alembic migrations.
 - **No user authentication yet:** Saved history and conversations are stored in a shared local database without per-user accounts or vector embeddings (ChromaDB semantic retrieval comes in a later stage).
+
+## React Frontend Architecture (Day 11)
+
+- **API Integration Layer (`frontend/src/services/api.ts` & `src/types/api.ts`):** Uses `VITE_API_BASE_URL` (default `http://127.0.0.1:8000`), mirrors FastAPI schemas strictly without inventing fields, surfaces real backend errors (such as missing `GEMINI_API_KEY` `HTTP 503` or offline backend notices), and renders source links verbatim.
+- **Components (`frontend/src/components/`):**
+  - `Sidebar.tsx`: App logo, collapsible rail (`lg`), mobile drawer, **New Research** button, **New Conversation** creator (`POST /conversations`), switchable **Chats** (`GET/DELETE /conversations`) and **Reports** (`GET/DELETE /history`) lists, and empty-history states.
+  - `ChatThread.tsx`: Welcome workspace with starter prompts, chronological conversation messages, loading states, and error alert banners.
+  - `ResearchReportCard.tsx`: Structured title, request summary, numbered sections & key points, conclusion, verifiable source links (`sources_opened_verified` notice), generation mode/model pills, and workflow summary.
+  - `PromptInput.tsx`: Multiline textarea with `Enter`-to-send (`Shift+Enter` for newline), empty-input validation, execution mode toggle (`POST /research` vs. `POST /workflow`), and `Auto`/`On`/`Off` web search selector.
 
 ## Running Tests
 

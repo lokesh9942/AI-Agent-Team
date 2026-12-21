@@ -12,6 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import (  # noqa: E402
+    DEFAULT_CORS_ORIGINS,
     DEFAULT_DATABASE_URL,
     DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     DEFAULT_GEMINI_MAX_RETRIES,
@@ -203,6 +204,23 @@ class TestConfig(unittest.TestCase):
                 with patch.dict(os.environ, bad_db_env, clear=True):
                     with self.assertRaises(ConfigurationError):
                         get_settings(env_paths=())
+
+    def test_loads_and_validates_cors_origins(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = get_settings(env_paths=())
+        self.assertEqual(defaults.cors_origins, DEFAULT_CORS_ORIGINS)
+
+        with patch.dict(
+            os.environ,
+            {"CORS_ORIGINS": "http://localhost:5173/, https://example.com"},
+            clear=True,
+        ):
+            custom = get_settings(env_paths=())
+        self.assertEqual(custom.cors_origins, ("http://localhost:5173", "https://example.com"))
+
+        with patch.dict(os.environ, {"CORS_ORIGINS": "not-an-origin"}, clear=True):
+            with self.assertRaises(ConfigurationError):
+                get_settings(env_paths=())
 
 
 if __name__ == "__main__":

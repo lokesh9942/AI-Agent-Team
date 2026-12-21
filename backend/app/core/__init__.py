@@ -1,6 +1,7 @@
 """Core configuration utilities for AI Agent Team."""
 
 from app.core.config import (
+    DEFAULT_CORS_ORIGINS,
     DEFAULT_DATABASE_URL,
     DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     DEFAULT_GEMINI_MAX_RETRIES,
@@ -22,6 +23,7 @@ from app.core.config import (
 
 __all__ = [
     "ConfigurationError",
+    "DEFAULT_CORS_ORIGINS",
     "DEFAULT_DATABASE_URL",
     "DEFAULT_GEMINI_MAX_OUTPUT_TOKENS",
     "DEFAULT_GEMINI_MAX_RETRIES",

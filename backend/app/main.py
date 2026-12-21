@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     conversations_router,
@@ -12,6 +13,7 @@ from app.api import (
     research_router,
     workflow_router,
 )
+from app.core import get_settings
 from app.db import init_database
 
 
@@ -27,6 +29,14 @@ app = FastAPI(
     description="Backend API for the multi-agent research and study assistant.",
     version="0.1.0",
     lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(get_settings().cors_origins),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 app.include_router(plan_router)

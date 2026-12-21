@@ -169,8 +169,26 @@ class TestDatabaseAndHistoryAPI(unittest.TestCase):
 
     def test_database_startup_creates_all_tables_in_sqlite_file(self) -> None:
         with TestClient(app) as client:
-            health = client.get("/health")
+            health = client.get("/health", headers={"Origin": "http://127.0.0.1:5173"})
             self.assertEqual(health.status_code, 200)
+            self.assertEqual(
+                health.headers.get("access-control-allow-origin"),
+                "http://127.0.0.1:5173",
+            )
+
+            preflight = client.options(
+                "/research",
+                headers={
+                    "Origin": "http://localhost:5173",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type",
+                },
+            )
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-origin"),
+                "http://localhost:5173",
+            )
 
         self.assertTrue(self.db_path.is_file())
         engine = init_database(database_url=self.db_url)
