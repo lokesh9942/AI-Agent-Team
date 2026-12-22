@@ -1,27 +1,44 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Globe, Layers, Loader2, Send, Sparkles } from "lucide-react";
-import type { ExecutionMode, WebSearchToggle } from "../types/api";
+import { Compass, Globe, Layers, Loader2, Send, Sparkles } from "lucide-react";
+import type { ExecutionMode, WebSearchToggle, WorkflowTypeOption } from "../types/api";
 
 interface PromptInputProps {
   value: string;
   onChange: (next: string) => void;
   mode: ExecutionMode;
   onModeChange: (next: ExecutionMode) => void;
+  workflowType: WorkflowTypeOption | null;
+  onWorkflowTypeChange: (next: WorkflowTypeOption | null) => void;
   webSearch: WebSearchToggle;
   onWebSearchChange: (next: WebSearchToggle) => void;
   isSubmitting: boolean;
   onSubmit: (question: string) => void;
+  onPreviewPlan: (question: string) => void;
 }
+
+const WORKFLOW_SCOPE_OPTIONS: readonly {
+  value: WorkflowTypeOption | null;
+  label: string;
+}[] = [
+  { value: null, label: "Auto" },
+  { value: "research_only", label: "Research Only" },
+  { value: "research_and_writing", label: "Research + Write" },
+  { value: "research_writing_review", label: "Single Pass" },
+  { value: "full_multi_agent", label: "Full Team" },
+];
 
 export function PromptInput({
   value,
   onChange,
   mode,
   onModeChange,
+  workflowType,
+  onWorkflowTypeChange,
   webSearch,
   onWebSearchChange,
   isSubmitting,
   onSubmit,
+  onPreviewPlan,
 }: PromptInputProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -33,15 +50,29 @@ export function PromptInput({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [value]);
 
-  const handleSend = () => {
+  const validatePrompt = (): string | null => {
     const trimmed = value.trim();
     if (!trimmed) {
       setValidationError("Please enter a research or study question before sending.");
       textareaRef.current?.focus();
-      return;
+      return null;
     }
     setValidationError(null);
-    onSubmit(trimmed);
+    return trimmed;
+  };
+
+  const handleSend = () => {
+    const trimmed = validatePrompt();
+    if (trimmed) {
+      onSubmit(trimmed);
+    }
+  };
+
+  const handlePlan = () => {
+    const trimmed = validatePrompt();
+    if (trimmed) {
+      onPreviewPlan(trimmed);
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -54,8 +85,8 @@ export function PromptInput({
   };
 
   return (
-    <div className="border-t border-slate-800/80 bg-slate-950/90 px-4 py-3.5 backdrop-blur-md sm:px-6">
-      <div className="mx-auto max-w-4xl">
+    <div className="border-t border-slate-800/80 bg-slate-950/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
+      <div className="mx-auto max-w-5xl">
         {/* Controls Toolbar */}
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -119,10 +150,48 @@ export function PromptInput({
             </div>
           </div>
 
-          <span className="hidden text-[11px] text-slate-500 sm:inline">
+          <span className="hidden text-[11px] text-slate-500 md:inline">
             Enter to send · Shift+Enter for new line
           </span>
         </div>
+
+        {/* Workflow Scope Selector (only when Team Workflow mode is selected) */}
+        {mode === "workflow" && (
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div
+              role="group"
+              aria-label="Workflow scope"
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/80 bg-slate-900/70 p-0.5"
+            >
+              <span className="px-2 text-[11px] text-slate-500">Scope:</span>
+              {WORKFLOW_SCOPE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => onWorkflowTypeChange(opt.value)}
+                  disabled={isSubmitting}
+                  className={`rounded-lg px-2 py-1 text-[11px] transition ${
+                    workflowType === opt.value
+                      ? "bg-slate-800 font-medium text-indigo-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={handlePlan}
+              disabled={isSubmitting}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-indigo-500/40 hover:bg-slate-800 hover:text-indigo-200 disabled:opacity-60"
+            >
+              <Compass className="h-3 w-3 text-indigo-400" />
+              <span>Preview Team Plan</span>
+            </button>
+          </div>
+        )}
 
         {/* Input Box */}
         <div
@@ -154,7 +223,7 @@ export function PromptInput({
             onClick={handleSend}
             disabled={isSubmitting}
             aria-label="Send research question"
-            className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isSubmitting ? (
               <Loader2 className="h-4 w-4 animate-spin" />

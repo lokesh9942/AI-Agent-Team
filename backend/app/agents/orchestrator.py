@@ -39,6 +39,48 @@ MAX_REVISIONS_LIMIT = 3
 DEFAULT_MIN_QUALITY_SCORE = 80
 
 ProgressCallback = Callable[[str, str, int], None]
+StageObserver = Callable[[dict[str, object]], None]
+
+
+def _notify_stage_observer(observer: StageObserver | None, event: dict[str, object]) -> None:
+    """Forward a structured stage lifecycle event when a live observer is attached."""
+    if observer is not None:
+        observer(event)
+
+
+def _serialize_team_plan(team_plan: TeamPlan) -> dict[str, object]:
+    """Convert a TeamPlan into a JSON-serializable payload matching PlanResponse."""
+    return {
+        "question": team_plan.question,
+        "primary_agent": team_plan.primary_agent.value,
+        "intent": team_plan.intent,
+        "reasoning": team_plan.reasoning,
+        "mode": team_plan.mode,
+        "task_type": team_plan.task_type.value,
+        "workflow_type": team_plan.workflow_type.value,
+        "selected_agents": [agent.value for agent in team_plan.selected_agents],
+        "workflow": [
+            {
+                "step_number": step.step_number,
+                "agent": step.agent.value,
+                "task": step.task,
+                "depends_on": list(step.depends_on),
+            }
+            for step in team_plan.workflow
+        ],
+    }
+
+
+def _serialize_stage_status(stage: WorkflowStageStatus) -> dict[str, object]:
+    """Convert a WorkflowStageStatus into a JSON-serializable event dictionary."""
+    return {
+        "stage": stage.stage,
+        "agent_name": stage.agent_name,
+        "status": stage.status.value,
+        "selected": stage.selected,
+        "attempts": stage.attempts,
+        "detail": stage.detail,
+    }
 
 _SUMMARY_CUE_PATTERN = re.compile(
     r"\b(?:summary|summarize|brief|concise|recap|cheat sheet|highlights?|overview)\b",
@@ -333,6 +375,7 @@ class MultiAgentOrchestrator:
         recover_on_error: bool = False,
         use_web_search: bool | None = None,
         progress_callback: ProgressCallback | None = None,
+        stage_observer: StageObserver | None = None,
     ) -> WorkflowResult:
         """Execute a dynamic, intelligently routed multi-agent workflow."""
         safe_question = question.strip() if isinstance(question, str) else ""
@@ -369,9 +412,35 @@ class MultiAgentOrchestrator:
 
         # Stage 1: Team Manager Agent (classification + dynamic agent selection)
         tm_attempts = 1
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "team_manager",
+                "agent_name": "Team Manager Agent",
+                "status": "running",
+                "selected": True,
+                "attempts": tm_attempts,
+                "detail": "Classifying request and selecting required specialist agents...",
+                "percent_complete": tracker._percent(),
+            },
+        )
         try:
             team_plan = self.team_manager.create_plan(question, workflow_type=requested_workflow)
         except InvalidQuestionError as exc:
+            _notify_stage_observer(
+                stage_observer,
+                {
+                    "type": "stage",
+                    "stage": "team_manager",
+                    "agent_name": "Team Manager Agent",
+                    "status": "failed",
+                    "selected": True,
+                    "attempts": tm_attempts,
+                    "detail": str(exc),
+                    "percent_complete": tracker._percent(),
+                },
+            )
             tracker.emit("team_manager", StageStatus.FAILED, str(exc))
             stages = self._build_stages(
                 selected_agents=None,
@@ -407,6 +476,19 @@ class MultiAgentOrchestrator:
 
             if team_plan is None:
                 err_msg = str(exc) or "Team Manager failed to create a workflow plan."
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "team_manager",
+                        "agent_name": "Team Manager Agent",
+                        "status": "failed",
+                        "selected": True,
+                        "attempts": tm_attempts,
+                        "detail": err_msg,
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 tracker.emit("team_manager", StageStatus.FAILED, err_msg)
                 stages = self._build_stages(
                     selected_agents=None,
@@ -438,6 +520,50 @@ class MultiAgentOrchestrator:
             f"(primary='{team_plan.primary_agent.value}', selected={[a.value for a in selected_agents]})."
         )
         tracker.emit("team_manager", StageStatus.COMPLETED, tm_detail, mark_completed=True)
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "team_manager",
+                "agent_name": "Team Manager Agent",
+                "status": "completed",
+                "selected": True,
+                "attempts": tm_attempts,
+                "detail": tm_detail,
+                "percent_complete": tracker._percent(),
+            },
+        )
+        planned_stages = self._build_stages(
+            selected_agents=selected_set,
+            workflow_type=active_workflow_type,
+            tm_status=StageStatus.COMPLETED,
+            tm_attempts=tm_attempts,
+            tm_detail=tm_detail,
+            res_status=StageStatus.PENDING,
+            res_detail=_get_step_task(team_plan, AgentRole.RESEARCH, "")
+            if AgentRole.RESEARCH in selected_set
+            else "",
+            wri_status=StageStatus.PENDING,
+            wri_detail=_get_step_task(team_plan, AgentRole.WRITER, "")
+            if AgentRole.WRITER in selected_set
+            else "",
+            rev_status=StageStatus.PENDING,
+            rev_detail=_get_step_task(team_plan, AgentRole.REVIEWER, "")
+            if AgentRole.REVIEWER in selected_set
+            else "",
+        )
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "plan",
+                "workflow_type": active_workflow_type.value,
+                "task_type": active_task_type.value,
+                "selected_agents": [a.value for a in selected_agents],
+                "team_plan": _serialize_team_plan(team_plan),
+                "stages": [_serialize_stage_status(stage) for stage in planned_stages],
+                "percent_complete": tracker._percent(),
+            },
+        )
 
         # Stage 2: Research Agent
         research_report: ResearchReport | None = None
@@ -449,6 +575,19 @@ class MultiAgentOrchestrator:
                 team_plan,
                 AgentRole.RESEARCH,
                 f"Research key concepts for: {team_plan.question}",
+            )
+            _notify_stage_observer(
+                stage_observer,
+                {
+                    "type": "stage",
+                    "stage": "research",
+                    "agent_name": "Research Agent",
+                    "status": "running",
+                    "selected": True,
+                    "attempts": res_attempts,
+                    "detail": research_task,
+                    "percent_complete": tracker._percent(),
+                },
             )
             try:
                 research_context = f"Task type: {active_task_type.value}. Task: {research_task}"
@@ -469,6 +608,19 @@ class MultiAgentOrchestrator:
             except Exception as exc:
                 err_msg = str(exc) or "Research Agent failed to generate a report."
                 err_code, recovery_hint = _classify_research_error(exc)
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "research",
+                        "agent_name": "Research Agent",
+                        "status": "failed",
+                        "selected": True,
+                        "attempts": res_attempts,
+                        "detail": err_msg,
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 tracker.emit("research", StageStatus.FAILED, err_msg)
                 stages = self._build_stages(
                     selected_agents=selected_set,
@@ -506,6 +658,19 @@ class MultiAgentOrchestrator:
                 f"({len(research_report.sections)} sections, model={research_report.model}{source_summary})."
             )
             tracker.emit("research", StageStatus.COMPLETED, res_detail, mark_completed=True)
+            _notify_stage_observer(
+                stage_observer,
+                {
+                    "type": "stage",
+                    "stage": "research",
+                    "agent_name": "Research Agent",
+                    "status": "completed",
+                    "selected": True,
+                    "attempts": res_attempts,
+                    "detail": res_detail,
+                    "percent_complete": tracker._percent(),
+                },
+            )
 
         # Short-circuit cleanly for Research-Only workflow (prevent unnecessary Writer/Reviewer calls)
         if AgentRole.WRITER not in selected_set:
@@ -567,6 +732,19 @@ class MultiAgentOrchestrator:
         )
         writer_attempts = 1
         study_notes: StudyNotes | None = None
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "writer",
+                "agent_name": "Writer Agent",
+                "status": "running",
+                "selected": True,
+                "attempts": writer_attempts,
+                "detail": f"Generating {resolved_style.value} study notes: {writer_task}",
+                "percent_complete": tracker._percent(),
+            },
+        )
 
         try:
             study_notes = self.writer_agent.write_notes(
@@ -591,6 +769,19 @@ class MultiAgentOrchestrator:
 
             if study_notes is None:
                 err_msg = str(exc) or "Writer Agent failed to create study notes."
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "writer",
+                        "agent_name": "Writer Agent",
+                        "status": "failed",
+                        "selected": True,
+                        "attempts": writer_attempts,
+                        "detail": err_msg,
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 tracker.emit("writer", StageStatus.FAILED, err_msg)
                 stages = self._build_stages(
                     selected_agents=selected_set,
@@ -629,6 +820,19 @@ class MultiAgentOrchestrator:
             f"Generated {study_notes.style.value} study notes ({len(study_notes.sections)} sections)."
         )
         tracker.emit("writer", StageStatus.COMPLETED, wri_initial_detail, mark_completed=True)
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "writer",
+                "agent_name": "Writer Agent",
+                "status": "completed",
+                "selected": True,
+                "attempts": writer_attempts,
+                "detail": wri_initial_detail,
+                "percent_complete": tracker._percent(),
+            },
+        )
 
         # Short-circuit cleanly for Research + Writing workflow (prevent unnecessary Reviewer call)
         if AgentRole.REVIEWER not in selected_set:
@@ -683,6 +887,19 @@ class MultiAgentOrchestrator:
         revisions_performed = 0
         revision_triggered = False
         review_report: ReviewReport | None = None
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "reviewer",
+                "agent_name": "Reviewer Agent",
+                "status": "running",
+                "selected": True,
+                "attempts": reviewer_attempts,
+                "detail": reviewer_task,
+                "percent_complete": tracker._percent(),
+            },
+        )
 
         try:
             review_report = self.reviewer_agent.review(study_notes, focus=reviewer_task)
@@ -702,6 +919,19 @@ class MultiAgentOrchestrator:
 
             if review_report is None:
                 err_msg = str(exc) or "Reviewer Agent failed to review study notes."
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "reviewer",
+                        "agent_name": "Reviewer Agent",
+                        "status": "failed",
+                        "selected": True,
+                        "attempts": reviewer_attempts,
+                        "detail": err_msg,
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 tracker.emit("reviewer", StageStatus.FAILED, err_msg)
                 stages = self._build_stages(
                     selected_agents=selected_set,
@@ -772,6 +1002,38 @@ class MultiAgentOrchestrator:
                 )
 
                 writer_attempts += 1
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "reviewer",
+                        "agent_name": "Reviewer Agent",
+                        "status": "completed",
+                        "selected": True,
+                        "attempts": reviewer_attempts,
+                        "detail": (
+                            f"Initial review scored {review_report.quality_score}/100; "
+                            f"requesting revision {next_revision}/{max_revisions}."
+                        ),
+                        "percent_complete": tracker._percent(),
+                    },
+                )
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "writer",
+                        "agent_name": "Writer Agent",
+                        "status": "running",
+                        "selected": True,
+                        "attempts": writer_attempts,
+                        "detail": (
+                            f"Revising study notes (revision {next_revision}/{max_revisions}) "
+                            "based on reviewer feedback..."
+                        ),
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 try:
                     revised_notes = self.writer_agent.write_notes(
                         research_report,
@@ -785,6 +1047,19 @@ class MultiAgentOrchestrator:
                         )
                         break
                     err_msg = str(exc) or "Writer Agent failed during revision."
+                    _notify_stage_observer(
+                        stage_observer,
+                        {
+                            "type": "stage",
+                            "stage": "writer",
+                            "agent_name": "Writer Agent",
+                            "status": "failed",
+                            "selected": True,
+                            "attempts": writer_attempts,
+                            "detail": err_msg,
+                            "percent_complete": tracker._percent(),
+                        },
+                    )
                     tracker.emit("writer", StageStatus.FAILED, err_msg)
                     stages = self._build_stages(
                         selected_agents=selected_set,
@@ -838,6 +1113,35 @@ class MultiAgentOrchestrator:
                 revisions_performed = next_revision
 
                 reviewer_attempts += 1
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "writer",
+                        "agent_name": "Writer Agent",
+                        "status": "completed",
+                        "selected": True,
+                        "attempts": writer_attempts,
+                        "detail": (
+                            f"Completed revision {revisions_performed}/{max_revisions} "
+                            f"({len(study_notes.sections)} sections)."
+                        ),
+                        "percent_complete": tracker._percent(),
+                    },
+                )
+                _notify_stage_observer(
+                    stage_observer,
+                    {
+                        "type": "stage",
+                        "stage": "reviewer",
+                        "agent_name": "Reviewer Agent",
+                        "status": "running",
+                        "selected": True,
+                        "attempts": reviewer_attempts,
+                        "detail": f"Re-reviewing revised study notes (attempt {reviewer_attempts})...",
+                        "percent_complete": tracker._percent(),
+                    },
+                )
                 try:
                     review_report = self.reviewer_agent.review(study_notes, focus=reviewer_task)
                 except Exception as exc:
@@ -852,6 +1156,19 @@ class MultiAgentOrchestrator:
                         break
 
                     err_msg = str(exc) or "Reviewer Agent failed while checking revised notes."
+                    _notify_stage_observer(
+                        stage_observer,
+                        {
+                            "type": "stage",
+                            "stage": "reviewer",
+                            "agent_name": "Reviewer Agent",
+                            "status": "failed",
+                            "selected": True,
+                            "attempts": reviewer_attempts,
+                            "detail": err_msg,
+                            "percent_complete": tracker._percent(),
+                        },
+                    )
                     wri_detail = (
                         f"Generated {study_notes.style.value} study notes "
                         f"(revisions={revisions_performed})."
@@ -910,6 +1227,19 @@ class MultiAgentOrchestrator:
             f"(issues={len(review_report.issues)}, factual_accuracy_verified={review_report.factual_accuracy_verified})."
         )
         tracker.emit("reviewer", StageStatus.COMPLETED, rev_detail, mark_completed=True)
+        _notify_stage_observer(
+            stage_observer,
+            {
+                "type": "stage",
+                "stage": "reviewer",
+                "agent_name": "Reviewer Agent",
+                "status": "completed",
+                "selected": True,
+                "attempts": reviewer_attempts,
+                "detail": rev_detail,
+                "percent_complete": tracker._percent(),
+            },
+        )
 
         stages = self._build_stages(
             selected_agents=selected_set,

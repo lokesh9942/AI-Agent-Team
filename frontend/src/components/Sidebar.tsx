@@ -3,6 +3,7 @@ import {
   Bot,
   FileText,
   History,
+  LayoutDashboard,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
@@ -16,6 +17,8 @@ import {
 import type { ConversationSummary, ResearchHistoryItem } from "../types/api";
 
 interface SidebarProps {
+  activeView: "dashboard" | "workspace";
+  onSelectDashboard: () => void;
   isCollapsed: boolean;
   isMobileOpen: boolean;
   onToggleCollapse: () => void;
@@ -46,6 +49,8 @@ function formatShortDate(isoString: string): string {
 }
 
 export function Sidebar({
+  activeView,
+  onSelectDashboard,
   isCollapsed,
   isMobileOpen,
   onToggleCollapse,
@@ -152,6 +157,23 @@ export function Sidebar({
 
         {/* Primary Action Buttons */}
         <div className="shrink-0 space-y-2 p-3">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectDashboard();
+              onCloseMobile();
+            }}
+            title="Dashboard"
+            className={`flex w-full items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
+              activeView === "dashboard"
+                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                : "border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:bg-slate-800/80 hover:text-slate-100"
+            } ${isCollapsed ? "lg:px-0" : ""}`}
+          >
+            <LayoutDashboard className="h-4 w-4 shrink-0" />
+            <span className={isCollapsed ? "lg:hidden" : ""}>Dashboard</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {

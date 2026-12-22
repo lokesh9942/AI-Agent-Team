@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 11 — React + TypeScript Frontend & Backend Integration**
-> Built a modern dark-theme React + TypeScript + Vite + Tailwind CSS + Lucide React interface inside `frontend/` with a collapsible sidebar, conversation & saved-report browsing, welcome workspace, multiline Enter-to-send composer, structured `ResearchReport` viewer with source citations, loading/error states, and FastAPI `CORSMiddleware` integration.
+> **Current Stage: Day 12 — Dashboard & Real-Time AI Agent Progress UI**
+> Extended the React + TypeScript frontend (`frontend/`) and FastAPI workflow router (`backend/app/api/workflow.py`) with a data-accurate **Overview Dashboard**, visual **Workflow Pipeline** (`Team Manager → Research → Writer → Reviewer`), **4-Agent Status Cards** (`Waiting`, `Running`, `Completed`, `Skipped`, `Failed`), interactive `POST /plan` team-plan previews, workflow scope controls (`auto`, `research_only`, `research_and_writing`, `research_writing_review`, `full_multi_agent`), and real Server-Sent Events progress streaming (`POST /workflow/stream`) without simulated timers.
 
 ## Planned Tech Stack
 
@@ -42,7 +42,7 @@ AI-Agent-Team2/
 │   │   │   ├── dependencies.py     # Shared DB session/repository dependencies & error mapping
 │   │   │   ├── plan.py             # POST /plan endpoint (Team Manager)
 │   │   │   ├── research.py         # POST /research endpoint (Research Agent + DB save)
-│   │   │   ├── workflow.py         # POST /workflow endpoint (Multi-Agent Orchestrator + DB save)
+│   │   │   ├── workflow.py         # POST /workflow & SSE POST /workflow/stream endpoints (Multi-Agent Orchestrator)
 │   │   │   ├── history.py          # POST/GET/DELETE /history endpoints
 │   │   │   └── conversations.py    # POST/GET/DELETE /conversations and /messages endpoints
 │   │   └── agents/
@@ -68,24 +68,32 @@ AI-Agent-Team2/
 │   │   ├── test_workflow_automation.py # Day 7 dynamic workflows, progress, and recovery tests
 │   │   ├── test_gemini_integration.py  # Day 8 mocked Gemini retries, timeouts, and validation tests
 │   │   ├── test_web_search.py          # Day 9 mocked Tavily search, URL checks, and API tests
-│   │   └── test_database.py            # Day 10 isolated SQLite history & conversation API tests
+│   │   ├── test_database.py            # Day 10 isolated SQLite history & conversation API tests
+│   │   └── test_workflow_stream.py     # Day 12 SSE workflow streaming, stage progress & validation tests
 │   └── requirements.txt            # Pinned Python dependencies
 └── frontend/
     ├── .env.example                # Optional VITE_API_BASE_URL setting
-    ├── README.md                   # Frontend setup and commands
+    ├── README.md                   # Frontend setup, test, and screenshot guide
     ├── index.html
     ├── package.json                # React, TypeScript, Vite, Tailwind, Lucide React
     ├── vite.config.ts
+    ├── tests/
+    │   └── workflowProgress.test.ts # Node test suite for Dashboard metrics & Agent progress reducer
     └── src/
-        ├── App.tsx                 # Main layout, state coordination, API calls
+        ├── App.tsx                 # Dashboard/Studio navigation, state coordination, API calls
         ├── index.css               # Tailwind v4 dark theme styles
-        ├── types/api.ts            # Exact FastAPI Pydantic TypeScript interfaces
-        ├── services/api.ts         # Typed fetch client reading VITE_API_BASE_URL
+        ├── types/api.ts            # Exact FastAPI Pydantic & SSE TypeScript interfaces
+        ├── services/api.ts         # Typed REST + SSE client reading VITE_API_BASE_URL
+        ├── utils/
+        │   └── workflowProgress.ts # Honest stage state reducers, workflow catalog & Dashboard stats
         └── components/
-            ├── Sidebar.tsx         # Brand header, collapse toggle, chats & saved reports
-            ├── ChatThread.tsx      # Welcome screen, messages, loading & error banners
-            ├── ResearchReportCard.tsx # Structured report, sources & workflow view
-            └── PromptInput.tsx     # Multiline composer, mode selector, Enter-to-send
+            ├── Sidebar.tsx         # Brand header, Dashboard nav, collapse toggle, chats & reports
+            ├── DashboardView.tsx   # Project status, real DB totals, modes & recent sessions
+            ├── WorkflowPipeline.tsx # 4-stage visual pipeline, % bar & backend execution log
+            ├── AgentStatusCards.tsx # Team Manager, Research, Writer & Reviewer status cards
+            ├── ChatThread.tsx      # Research Studio thread, plan preview, messages & alerts
+            ├── ResearchReportCard.tsx # Report sections, sources, study notes & review scorecard
+            └── PromptInput.tsx     # Multiline composer, mode/scope/search toggles & Plan preview
 ```
 
 ## Setup Instructions
@@ -192,6 +200,7 @@ npm.cmd run build
 - `POST /plan` — Ask the Team Manager Agent to route a question and prepare a 3-agent workflow.
 - `POST /research` — Ask the Research Agent to generate a structured research report (auto-saves to history by default).
 - `POST /workflow` — Run the full 4-agent pipeline (`Team Manager → Research → Writer → Reviewer → Final Output`) and optionally save results.
+- `POST /workflow/stream` — Execute a dynamic multi-agent workflow on a background thread and stream real-time Server-Sent Events (`team_manager`, `plan`, `research`, `writer`, `reviewer`, and final `result`) without simulated timers.
 - `POST /history` — Save a structured research report manually (deduplicates identical reports).
 - `GET /history` — List saved research history with `limit` / `offset` pagination.
 - `GET /history/{research_id}` — Fetch one complete saved research report by UUID.
@@ -460,19 +469,36 @@ GET /conversations/{conversation_id}/messages
 - **Schema migrations:** Tables are created automatically via `Base.metadata.create_all`; column-level schema changes on an existing database would later benefit from Alembic migrations.
 - **No user authentication yet:** Saved history and conversations are stored in a shared local database without per-user accounts or vector embeddings (ChromaDB semantic retrieval comes in a later stage).
 
-## React Frontend Architecture (Day 11)
+## React Frontend, Dashboard & Agent Progress UI (Day 11–12)
 
-- **API Integration Layer (`frontend/src/services/api.ts` & `src/types/api.ts`):** Uses `VITE_API_BASE_URL` (default `http://127.0.0.1:8000`), mirrors FastAPI schemas strictly without inventing fields, surfaces real backend errors (such as missing `GEMINI_API_KEY` `HTTP 503` or offline backend notices), and renders source links verbatim.
-- **Components (`frontend/src/components/`):**
-  - `Sidebar.tsx`: App logo, collapsible rail (`lg`), mobile drawer, **New Research** button, **New Conversation** creator (`POST /conversations`), switchable **Chats** (`GET/DELETE /conversations`) and **Reports** (`GET/DELETE /history`) lists, and empty-history states.
-  - `ChatThread.tsx`: Welcome workspace with starter prompts, chronological conversation messages, loading states, and error alert banners.
-  - `ResearchReportCard.tsx`: Structured title, request summary, numbered sections & key points, conclusion, verifiable source links (`sources_opened_verified` notice), generation mode/model pills, and workflow summary.
-  - `PromptInput.tsx`: Multiline textarea with `Enter`-to-send (`Shift+Enter` for newline), empty-input validation, execution mode toggle (`POST /research` vs. `POST /workflow`), and `Auto`/`On`/`Off` web search selector.
+- **API & Streaming Layer (`frontend/src/services/api.ts` & `src/types/api.ts`):** Uses `VITE_API_BASE_URL` (default `http://127.0.0.1:8000`), mirrors FastAPI schemas strictly without inventing fields, consumes `POST /workflow/stream` SSE events with automatic `POST /workflow` fallback, surfaces real backend errors (such as missing `GEMINI_API_KEY` or offline notices), and renders source links verbatim.
+- **Dashboard (`DashboardView.tsx` & `utils/workflowProgress.ts`):** Displays the project title, live `GET /health` application status/version, true SQLite counts (`total` from `GET /conversations` and `GET /history`, plus web-grounded count across loaded reports), live 4-agent status overview, clickable `Available Workflow Modes`, `Recent Research Sessions`, `Recent Conversations`, and starter prompts without fabricated statistics.
+- **Visual Workflow & Agent Progress UI (`WorkflowPipeline.tsx` & `AgentStatusCards.tsx`):**
+  - Displays the 4-stage pipeline (`Team Manager → Research → Writer → Reviewer`) with an overall status badge, workflow type (`research_only`, `research_and_writing`, `research_writing_review`, `full_multi_agent`), completion percentage bar, revision counter, recovery actions, and collapsible backend `progress.events` log.
+  - Renders dedicated status cards for **Team Manager Agent**, **Research Agent**, **Writer Agent**, and **Reviewer Agent** supporting real **Waiting**, **Running**, **Completed**, **Skipped** (`Not Selected` vs. skipped downstream), and **Failed** states, along with assigned tasks, execution results, attempt counts, and error/recovery hints.
+- **Workspace Components (`frontend/src/components/`):**
+  - `Sidebar.tsx`: App logo, **Dashboard** shortcut, collapsible rail (`lg`), mobile drawer, **New Research**, **New Conversation**, switchable **Chats** (`GET/DELETE /conversations`) and **Reports** (`GET/DELETE /history`) lists.
+  - `ChatThread.tsx`: Hosts live Workflow Pipeline + Agent Cards, `POST /plan` Team Manager preview, chronological conversation messages, saved report viewer, and dismissible alerts.
+  - `ResearchReportCard.tsx`: Structured headings/key points, source citations with verification notice, expandable **Study Notes**, and expandable **Review Scorecard** (5 category scores `/20`, strengths, weaknesses, disclaimer).
+  - `PromptInput.tsx`: Multiline textarea (`Enter` to send, `Shift+Enter` for newline), empty validation, mode toggle (`POST /research` vs. `POST /workflow/stream`), workflow scope selector (`Auto`, `Research Only`, `Research + Write`, `Single Pass`, `Full Team`), **Preview Team Plan** (`POST /plan`), and `Auto`/`On`/`Off` web search controls.
+
+### Capturing Updated Screenshots Locally
+
+1. Start the FastAPI backend (`.\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload`) and the React frontend (`npm.cmd --prefix frontend run dev`).
+2. Open `http://127.0.0.1:5173` in your browser to view/capture the **Overview Dashboard** (application status, real metrics, workflow modes, recent sessions).
+3. Select **Full Team Workflow**, enter a question, and capture **Preview Team Plan** (`POST /plan` works without API keys) or a workflow execution run in **Research Studio** showing the 4-stage pipeline and Agent Status Cards.
 
 ## Running Tests
 
 All unit and API tests use mocked data/responses and require **no API key**:
 
 ```powershell
+# Backend unit & API tests (includes POST /workflow/stream SSE tests)
 .\backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -t backend -v
+
+# Frontend TypeScript check & production build
+npm.cmd --prefix frontend run build
+
+# Frontend progress reducer & Dashboard stats unit tests
+npm.cmd --prefix frontend test
 ```

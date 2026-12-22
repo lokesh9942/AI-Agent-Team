@@ -54,6 +54,7 @@ from app.agents.orchestrator import (
     DEFAULT_MIN_QUALITY_SCORE,
     MAX_REVISIONS_LIMIT,
     MultiAgentOrchestrator,
+    StageObserver,
 )
 from app.agents.research_agent import ResearchAgent
 from app.agents.reviewer_agent import LocalReviewerProvider, ReviewerAgent
@@ -99,6 +100,7 @@ __all__ = [
     "ReviewSuggestion",
     "RuleBasedPlanner",
     "SearchTimeoutError",
+    "StageObserver",
     "StageStatus",
     "StudyNotes",
     "StudySection",

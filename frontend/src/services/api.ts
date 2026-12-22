@@ -8,12 +8,15 @@ import type {
   DeleteHistoryResponse,
   HealthResponse,
   MessageRole,
+  PlanRequestPayload,
+  PlanResponse,
   ResearchHistoryItem,
   ResearchHistoryListResponse,
   ResearchRequestPayload,
   ResearchResponse,
   WorkflowRequestPayload,
   WorkflowResponse,
+  WorkflowStreamEvent,
 } from "../types/api";
 
 const RAW_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://127.0.0.1:8000";
@@ -93,11 +96,113 @@ export function runResearch(payload: ResearchRequestPayload): Promise<ResearchRe
   });
 }
 
+export function runPlan(payload: PlanRequestPayload): Promise<PlanResponse> {
+  return requestJson<PlanResponse>("/plan", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function runWorkflow(payload: WorkflowRequestPayload): Promise<WorkflowResponse> {
   return requestJson<WorkflowResponse>("/workflow", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+function parseSseDataBlock(block: string): WorkflowStreamEvent | null {
+  const cleaned = block.trim();
+  if (!cleaned) return null;
+  const dataLines = cleaned
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim());
+  if (dataLines.length === 0) return null;
+  return JSON.parse(dataLines.join("\n")) as WorkflowStreamEvent;
+}
+
+export async function runWorkflowStream(
+  payload: WorkflowRequestPayload,
+  onEvent?: (event: WorkflowStreamEvent) => void
+): Promise<WorkflowResponse> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/workflow/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new ApiClientError(
+      `Unable to reach the FastAPI backend at ${API_BASE_URL}. Confirm Uvicorn is running.`
+    );
+  }
+
+  // Fallback for older backends that do not expose /workflow/stream yet.
+  if (response.status === 404 || response.status === 405) {
+    return runWorkflow(payload);
+  }
+
+  if (!response.ok) {
+    const errText = await response.text();
+    let parsed: unknown = null;
+    if (errText.trim()) {
+      try {
+        parsed = JSON.parse(errText) as unknown;
+      } catch {
+        parsed = null;
+      }
+    }
+    throw new ApiClientError(extractErrorMessage(parsed, response.status), response.status);
+  }
+
+  if (!response.body) {
+    return runWorkflow(payload);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalResult: WorkflowResponse | null = null;
+
+  const processBlock = (rawBlock: string) => {
+    const parsed = parseSseDataBlock(rawBlock);
+    if (!parsed) return;
+    if (parsed.type === "error") {
+      throw new ApiClientError(parsed.detail, parsed.status_code);
+    }
+    onEvent?.(parsed);
+    if (parsed.type === "result") {
+      finalResult = parsed.payload;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      processBlock(part);
+    }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    processBlock(buffer);
+  }
+
+  if (!finalResult) {
+    throw new ApiClientError(
+      "Workflow stream closed before returning final results from the backend."
+    );
+  }
+
+  return finalResult;
 }
 
 export function listHistory(limit = 30, offset = 0): Promise<ResearchHistoryListResponse> {

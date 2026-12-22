@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Cpu,
   ExternalLink,
   Globe,
@@ -30,6 +31,7 @@ function isSafeHttpUrl(rawUrl: string): boolean {
 
 export function ResearchReportCard({ report, workflow }: ResearchReportCardProps) {
   const [showStudyNotes, setShowStudyNotes] = useState(false);
+  const [showReviewDetails, setShowReviewDetails] = useState(false);
 
   const isWebGrounded = report.knowledge_basis === "web_search_and_gemini" && report.sources.length > 0;
   const savedId = "id" in report ? report.id : report.research_id;
@@ -197,7 +199,7 @@ export function ResearchReportCard({ report, workflow }: ResearchReportCardProps
           )}
         </section>
 
-        {/* Optional Workflow Execution Summary (when POST /workflow ran) */}
+        {/* Optional Workflow Execution Summary (when POST /workflow or /workflow/stream ran) */}
         {workflow && (
           <section className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -236,8 +238,8 @@ export function ResearchReportCard({ report, workflow }: ResearchReportCardProps
               ))}
             </div>
 
-            {workflow.study_notes && (
-              <div className="mt-3">
+            <div className="mt-3 flex flex-wrap items-center gap-4">
+              {workflow.study_notes && (
                 <button
                   type="button"
                   onClick={() => setShowStudyNotes((prev) => !prev)}
@@ -252,12 +254,67 @@ export function ResearchReportCard({ report, workflow }: ResearchReportCardProps
                     {showStudyNotes ? "Hide Generated Study Notes" : "View Generated Study Notes"}
                   </span>
                 </button>
+              )}
 
-                {showStudyNotes && (
-                  <pre className="mt-2.5 max-h-80 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 text-xs leading-relaxed text-slate-200">
-                    {workflow.study_notes.markdown}
-                  </pre>
+              {workflow.review_report && (
+                <button
+                  type="button"
+                  onClick={() => setShowReviewDetails((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300 hover:text-emerald-200"
+                >
+                  <ClipboardCheck className="h-3.5 w-3.5" />
+                  <span>
+                    {showReviewDetails ? "Hide Review Scorecard" : "View Review Scorecard"}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {showStudyNotes && workflow.study_notes && (
+              <pre className="mt-2.5 max-h-80 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 text-xs leading-relaxed text-slate-200">
+                {workflow.study_notes.markdown}
+              </pre>
+            )}
+
+            {showReviewDetails && workflow.review_report && (
+              <div className="mt-3 space-y-3 rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-xs">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                  {Object.entries(workflow.review_report.category_scores).map(([cat, score]) => (
+                    <div
+                      key={cat}
+                      className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5"
+                    >
+                      <p className="capitalize text-[10px] text-slate-400">{cat}</p>
+                      <p className="mt-0.5 font-mono font-semibold text-slate-100">{score}/20</p>
+                    </div>
+                  ))}
+                </div>
+
+                {workflow.review_report.strengths.length > 0 && (
+                  <div>
+                    <p className="font-semibold text-emerald-300">Strengths</p>
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-300">
+                      {workflow.review_report.strengths.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
+
+                {workflow.review_report.weaknesses.length > 0 && (
+                  <div>
+                    <p className="font-semibold text-amber-300">Areas to Improve</p>
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-300">
+                      {workflow.review_report.weaknesses.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-slate-400">
+                  {workflow.review_report.verification_disclaimer}
+                </p>
               </div>
             )}
           </section>

@@ -1,8 +1,13 @@
 """API route for running intelligent, dynamic multi-agent study and research workflows."""
 
+import asyncio
 import inspect
+import json
+import threading
+from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agents import (
@@ -12,11 +17,13 @@ from app.agents import (
     AgentRole,
     MultiAgentOrchestrator,
     ReviewCategory,
+    StageObserver,
     StageStatus,
     TaskType,
     WorkflowType,
     WritingStyle,
 )
+from app.agents.models import validate_question_text
 from app.api.dependencies import (
     get_history_repository,
     map_db_exception,
@@ -213,22 +220,14 @@ class WorkflowResponse(BaseModel):
     conversation_id: str | None = None
 
 
-@router.post(
-    "/workflow",
-    response_model=WorkflowResponse,
-    summary="Run an intelligent, dynamic multi-agent workflow",
-    responses={
-        400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
-        404: {"description": "Specified conversation_id was not found."},
-        500: {"description": "Saving workflow results to the database failed."},
-    },
-)
-def run_multi_agent_workflow(
+def _validate_and_execute_workflow(
     payload: WorkflowRequest,
-    orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
-    repo: HistoryRepository | None = Depends(get_history_repository),
+    orchestrator: MultiAgentOrchestrator,
+    repo: HistoryRepository | None,
+    *,
+    stage_observer: StageObserver | None = None,
 ) -> WorkflowResponse:
-    """Classify the request, select required agents, execute them with progress tracking, and return results."""
+    """Execute the multi-agent workflow, persist interactions, and format WorkflowResponse."""
     active_repo = resolve_optional_repository(repo)
     if active_repo is not None and payload.conversation_id is not None:
         try:
@@ -237,7 +236,7 @@ def run_multi_agent_workflow(
             map_db_exception(exc)
 
     run_params = inspect.signature(orchestrator.run_workflow).parameters
-    run_kwargs = {
+    run_kwargs: dict[str, object] = {
         "workflow_type": payload.workflow_type,
         "writing_style": payload.writing_style,
         "auto_revise": payload.auto_revise,
@@ -247,10 +246,12 @@ def run_multi_agent_workflow(
     }
     if "use_web_search" in run_params and payload.use_web_search is not None:
         run_kwargs["use_web_search"] = payload.use_web_search
+    if "stage_observer" in run_params and stage_observer is not None:
+        run_kwargs["stage_observer"] = stage_observer
 
     result = orchestrator.run_workflow(
         payload.question,
-        **run_kwargs,
+        **run_kwargs,  # type: ignore[arg-type]
     )
 
     if result.error_code in ("invalid_question", "invalid_configuration"):
@@ -439,4 +440,116 @@ def run_multi_agent_workflow(
         research_id=saved_id,
         saved_to_history=bool(saved_id),
         conversation_id=saved_conv_id,
+    )
+
+
+@router.post(
+    "/workflow",
+    response_model=WorkflowResponse,
+    summary="Run an intelligent, dynamic multi-agent workflow",
+    responses={
+        400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
+        404: {"description": "Specified conversation_id was not found."},
+        500: {"description": "Saving workflow results to the database failed."},
+    },
+)
+def run_multi_agent_workflow(
+    payload: WorkflowRequest,
+    orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
+    repo: HistoryRepository | None = Depends(get_history_repository),
+) -> WorkflowResponse:
+    """Classify the request, select required agents, execute them with progress tracking, and return results."""
+    return _validate_and_execute_workflow(payload, orchestrator, repo)
+
+
+@router.post(
+    "/workflow/stream",
+    summary="Stream real-time stage progress events for a multi-agent workflow",
+    responses={
+        200: {"description": "Server-Sent Events stream of live stage updates followed by the final WorkflowResponse."},
+        400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
+        404: {"description": "Specified conversation_id was not found."},
+    },
+)
+async def stream_multi_agent_workflow(
+    payload: WorkflowRequest,
+    orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
+    repo: HistoryRepository | None = Depends(get_history_repository),
+) -> StreamingResponse:
+    """Execute the multi-agent workflow in a background thread and stream real stage updates via SSE."""
+    try:
+        validate_question_text(payload.question)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    active_repo = resolve_optional_repository(repo)
+    if active_repo is not None and payload.conversation_id is not None:
+        try:
+            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+        except Exception as exc:
+            map_db_exception(exc)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
+
+    def _put_safely(item: dict[str, object] | None) -> None:
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            # Event loop already closed because client disconnected.
+            return
+
+    def push_event(event: dict[str, object]) -> None:
+        _put_safely(event)
+
+    def worker() -> None:
+        try:
+            workflow_resp = _validate_and_execute_workflow(
+                payload,
+                orchestrator,
+                repo,
+                stage_observer=push_event,
+            )
+            push_event({"type": "result", "payload": workflow_resp.model_dump(mode="json")})
+        except HTTPException as exc:
+            push_event(
+                {
+                    "type": "error",
+                    "status_code": exc.status_code,
+                    "detail": str(exc.detail),
+                }
+            )
+        except Exception:
+            push_event(
+                {
+                    "type": "error",
+                    "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "detail": "Unexpected error while executing multi-agent workflow.",
+                }
+            )
+        finally:
+            _put_safely(None)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    async def event_stream() -> AsyncIterator[str]:
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )

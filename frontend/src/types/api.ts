@@ -4,7 +4,45 @@ export type MessageRole = "user" | "assistant" | "system";
 
 export type ExecutionMode = "research" | "workflow";
 
+export type WorkflowTypeOption =
+  | "research_only"
+  | "research_and_writing"
+  | "research_writing_review"
+  | "full_multi_agent";
+
 export type WebSearchToggle = "auto" | "on" | "off";
+
+export type StageStatusValue =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "not_selected";
+
+export interface WorkflowStepResponse {
+  step_number: number;
+  agent: string;
+  task: string;
+  depends_on: number[];
+}
+
+export interface PlanRequestPayload {
+  question: string;
+  workflow_type?: WorkflowTypeOption | null;
+}
+
+export interface PlanResponse {
+  question: string;
+  primary_agent: string;
+  intent: string;
+  reasoning: string;
+  mode: string;
+  task_type: string;
+  workflow_type: string;
+  selected_agents: string[];
+  workflow: WorkflowStepResponse[];
+}
 
 export interface HealthResponse {
   status: string;
@@ -90,6 +128,19 @@ export interface StudyNotes {
   mode: string;
 }
 
+export interface ReviewIssue {
+  category: string;
+  severity: string;
+  message: string;
+  location: string;
+}
+
+export interface ReviewSuggestion {
+  category: string;
+  action: string;
+  priority: string;
+}
+
 export interface ReviewReport {
   target_type: string;
   title: string;
@@ -98,6 +149,8 @@ export interface ReviewReport {
   category_scores: Record<string, number>;
   strengths: string[];
   weaknesses: string[];
+  issues?: ReviewIssue[];
+  suggestions?: ReviewSuggestion[];
   factual_accuracy_verified: boolean;
   verification_disclaimer: string;
   mode: string;
@@ -114,7 +167,7 @@ export interface WorkflowFinalOutput {
 
 export interface WorkflowRequestPayload {
   question: string;
-  workflow_type?: string | null;
+  workflow_type?: WorkflowTypeOption | null;
   writing_style?: string | null;
   auto_revise?: boolean;
   max_revisions?: number;
@@ -128,11 +181,12 @@ export interface WorkflowRequestPayload {
 export interface WorkflowResponse {
   question: string;
   execution_status: string;
-  workflow_type: string;
+  workflow_type: WorkflowTypeOption | string;
   task_type: string;
   selected_agents: string[];
   stages: WorkflowStage[];
   progress: WorkflowProgress | null;
+  team_plan?: PlanResponse | null;
   research_report: ResearchResponse | null;
   study_notes: StudyNotes | null;
   review_report: ReviewReport | null;
@@ -148,6 +202,44 @@ export interface WorkflowResponse {
   saved_to_history: boolean;
   conversation_id: string | null;
 }
+
+export interface WorkflowStreamStageEvent {
+  type: "stage";
+  stage: string;
+  agent_name: string;
+  status: StageStatusValue;
+  selected: boolean;
+  attempts: number;
+  detail: string;
+  percent_complete: number;
+}
+
+export interface WorkflowStreamPlanEvent {
+  type: "plan";
+  workflow_type: string;
+  task_type: string;
+  selected_agents: string[];
+  team_plan: PlanResponse;
+  stages: WorkflowStage[];
+  percent_complete: number;
+}
+
+export interface WorkflowStreamResultEvent {
+  type: "result";
+  payload: WorkflowResponse;
+}
+
+export interface WorkflowStreamErrorEvent {
+  type: "error";
+  status_code: number;
+  detail: string;
+}
+
+export type WorkflowStreamEvent =
+  | WorkflowStreamStageEvent
+  | WorkflowStreamPlanEvent
+  | WorkflowStreamResultEvent
+  | WorkflowStreamErrorEvent;
 
 export interface ResearchHistoryItem {
   id: string;

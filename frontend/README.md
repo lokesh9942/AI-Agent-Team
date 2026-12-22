@@ -30,4 +30,12 @@ npm.cmd run dev
 
 # Type-check and build production bundle (dist/)
 npm.cmd run build
+
+# Run frontend unit tests (Dashboard stats & agent progress state reducers)
+npm.cmd run test
 ```
+
+## Day 12 Views & Features
+
+- **Overview Dashboard (`DashboardView.tsx`):** Shows `GET /health` application status, true SQLite `GET /conversations` & `GET /history` totals, live 4-agent status overview, workflow mode shortcuts, and recent research sessions & conversations.
+- **Workflow Progress & Agent Status Cards (`WorkflowPipeline.tsx`, `AgentStatusCards.tsx`):** Displays real-time SSE stage transitions from `POST /workflow/stream` (`Waiting`, `Running`, `Completed`, `Skipped`/`Not Selected`, `Failed`), per-agent assigned tasks, results, recovery hints, and expandable execution logs without simulated progress timers.

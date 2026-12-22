@@ -1,12 +1,25 @@
-import { AlertTriangle, BookOpenCheck, Bot, Loader2, Sparkles, User, X } from "lucide-react";
+import {
+  AlertTriangle,
+  BookOpenCheck,
+  Bot,
+  Compass,
+  Loader2,
+  Sparkles,
+  User,
+  X,
+} from "lucide-react";
 import type {
   ConversationMessage,
   ExecutionMode,
+  PlanResponse,
   ResearchHistoryItem,
   ResearchResponse,
   WorkflowResponse,
 } from "../types/api";
+import { formatSnakeLabel, type ProgressTrackerState } from "../utils/workflowProgress";
+import { AgentStatusCards } from "./AgentStatusCards";
 import { ResearchReportCard } from "./ResearchReportCard";
+import { WorkflowPipeline } from "./WorkflowPipeline";
 
 export interface ThreadTurn {
   id: string;
@@ -22,6 +35,8 @@ interface ChatThreadProps {
   sessionTurns: ThreadTurn[];
   selectedHistoryReport: ResearchHistoryItem | null;
   linkedReportsById: Record<string, ResearchHistoryItem>;
+  progressTracker: ProgressTrackerState;
+  planPreview: PlanResponse | null;
   isLoadingThread: boolean;
   isSubmitting: boolean;
   activeMode: ExecutionMode;
@@ -42,6 +57,8 @@ export function ChatThread({
   sessionTurns,
   selectedHistoryReport,
   linkedReportsById,
+  progressTracker,
+  planPreview,
   isLoadingThread,
   isSubmitting,
   activeMode,
@@ -49,14 +66,17 @@ export function ChatThread({
   onDismissError,
   onSelectStarterPrompt,
 }: ChatThreadProps) {
-  const showWelcome =
+  const showProgressSection = progressTracker.runMode !== "idle";
+  const showEmptyWorkspace =
     !isLoadingThread &&
     !selectedHistoryReport &&
+    !planPreview &&
+    !showProgressSection &&
     sessionTurns.length === 0 &&
     (!activeMessages || activeMessages.length === 0);
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-6 sm:px-6">
+    <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-4 py-6 sm:px-6">
       {/* Error Alert */}
       {errorMessage && (
         <div
@@ -81,6 +101,58 @@ export function ChatThread({
         </div>
       )}
 
+      {/* Live Workflow Progress & Agent Cards */}
+      {showProgressSection && (
+        <div className="space-y-3">
+          <WorkflowPipeline tracker={progressTracker} />
+          <AgentStatusCards
+            agents={progressTracker.agents}
+            recoveryHint={progressTracker.recoveryHint}
+            errorStage={progressTracker.errorStage}
+            errorCode={progressTracker.errorCode}
+          />
+        </div>
+      )}
+
+      {/* Team Manager Plan Preview (from POST /plan) */}
+      {planPreview && (
+        <section className="rounded-2xl border border-indigo-500/30 bg-slate-900/80 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <Compass className="h-4 w-4 text-indigo-400" />
+              <span>Team Manager Plan Preview</span>
+            </h3>
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2.5 py-0.5 text-indigo-300">
+                Primary: {formatSnakeLabel(planPreview.primary_agent)}
+              </span>
+              <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-slate-300">
+                {formatSnakeLabel(planPreview.workflow_type)}
+              </span>
+            </div>
+          </div>
+
+          <p className="mt-2 text-xs leading-relaxed text-slate-300">{planPreview.reasoning}</p>
+
+          <ol className="mt-3 space-y-2">
+            {planPreview.workflow.map((step) => (
+              <li
+                key={step.step_number}
+                className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+              >
+                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-indigo-500/20 font-mono text-[11px] font-semibold text-indigo-300">
+                  {step.step_number}
+                </span>
+                <div>
+                  <p className="font-semibold capitalize text-slate-200">{step.agent} Agent</p>
+                  <p className="mt-0.5 text-slate-400">{step.task}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+
       {/* Loading Thread State */}
       {isLoadingThread && (
         <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 py-10 text-sm text-slate-300">
@@ -89,59 +161,31 @@ export function ChatThread({
         </div>
       )}
 
-      {/* Welcome Screen */}
-      {showWelcome && (
-        <section className="animate-fade-slide-up mt-4 rounded-3xl border border-slate-800/80 bg-gradient-to-b from-slate-900/90 to-slate-950/90 p-6 shadow-2xl shadow-slate-950/70 sm:p-8">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/20 to-violet-500/20 ring-1 ring-indigo-500/30">
-            <Sparkles className="h-6 w-6 text-indigo-400" />
+      {/* Empty Studio Fallback */}
+      {showEmptyWorkspace && (
+        <section className="mt-2 rounded-3xl border border-slate-800/80 bg-gradient-to-b from-slate-900/90 to-slate-950/90 p-6 shadow-xl shadow-slate-950/70 sm:p-8">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-500/15 ring-1 ring-indigo-500/30">
+            <Sparkles className="h-5 w-5 text-indigo-400" />
           </div>
-
-          <h2 className="mt-4 text-2xl font-semibold tracking-tight text-slate-50">
-            Smart Research &amp; Study Assistant
+          <h2 className="mt-4 text-xl font-semibold tracking-tight text-slate-50">
+            Research Studio Workspace
           </h2>
-          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
-            Ask any research or study question below. The FastAPI multi-agent backend verifies
-            retrieved sources, structures reports with Gemini, and saves results to your local
-            SQLite history.
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
+            Enter a question below to launch the Research Agent or stream live stage-by-stage
+            updates across Team Manager, Research, Writer, and Reviewer agents.
           </p>
 
-          <div className="mt-6 grid gap-3 sm:grid-cols-3">
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/60 p-3.5">
-              <p className="text-xs font-semibold text-indigo-300">1. Research Agent</p>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                Retrieves Tavily web snippets (when configured) and structures key findings.
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/60 p-3.5">
-              <p className="text-xs font-semibold text-emerald-300">2. Writer &amp; Reviewer</p>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                Workflow mode turns reports into study notes and checks clarity &amp; structure.
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/60 p-3.5">
-              <p className="text-xs font-semibold text-violet-300">3. Persistent History</p>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                Browse previous conversations and saved reports anytime in the left sidebar.
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-6">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
-              Try a starter question
-            </p>
-            <div className="mt-2.5 flex flex-wrap gap-2">
-              {STARTER_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  onClick={() => onSelectStarterPrompt(prompt)}
-                  className="rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-indigo-500/40 hover:bg-slate-800 hover:text-indigo-200"
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
+          <div className="mt-5 flex flex-wrap gap-2">
+            {STARTER_PROMPTS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                onClick={() => onSelectStarterPrompt(prompt)}
+                className="rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-indigo-500/40 hover:bg-slate-800 hover:text-indigo-200"
+              >
+                {prompt}
+              </button>
+            ))}
           </div>
         </section>
       )}
@@ -234,7 +278,7 @@ export function ChatThread({
 
       {/* Loading Response Indicator */}
       {isSubmitting && (
-        <div className="animate-fade-slide-up flex items-center gap-3 rounded-2xl border border-indigo-500/30 bg-slate-900/90 px-4 py-4 text-sm text-slate-200 shadow-lg">
+        <div className="flex items-center gap-3 rounded-2xl border border-indigo-500/30 bg-slate-900/90 px-4 py-3.5 text-sm text-slate-200 shadow-lg">
           <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
           <div>
             <p className="font-medium text-slate-100">
@@ -243,7 +287,7 @@ export function ChatThread({
                 : "Research Agent analyzing question..."}
             </p>
             <p className="text-xs text-slate-400">
-              Communicating with the FastAPI backend and waiting for the real response.
+              Tracking real stage updates from the FastAPI backend.
             </p>
           </div>
         </div>
