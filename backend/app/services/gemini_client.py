@@ -12,6 +12,7 @@ from google.genai._gaos.errors.genaierror import GenAiError
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agents.models import (
+    GeminiRateLimitError,
     MissingAPIKeyError,
     ModelUnavailableError,
     ResearchGenerationError,
@@ -94,35 +95,92 @@ def _sanitize_error_text(text: str, api_key: str | None) -> str:
     return cleaned
 
 
-def _extract_status_code(exc: Exception) -> int | None:
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return an exception and its explicit __cause__ chain without cycling."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__
+    return chain
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
     """Extract an HTTP status code from google-genai SDK or GAOS exceptions."""
-    for attr in ("code", "status_code"):
+    for attr in ("status_code", "code"):
         val = getattr(exc, attr, None)
-        if isinstance(val, int):
+        if isinstance(val, int) and not isinstance(val, bool):
             return val
-    raw_resp = getattr(exc, "raw_response", None)
-    if raw_resp is not None:
-        resp_code = getattr(raw_resp, "status_code", None)
-        if isinstance(resp_code, int):
-            return resp_code
+    for resp_attr in ("raw_response", "response"):
+        raw_resp = getattr(exc, resp_attr, None)
+        if raw_resp is not None:
+            resp_code = getattr(raw_resp, "status_code", None)
+            if isinstance(resp_code, int) and not isinstance(resp_code, bool):
+                return resp_code
     return None
 
 
-def _is_timeout_exception(exc: Exception) -> bool:
-    """Return True if an exception represents a request timeout."""
-    if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
+def _extract_retry_after_seconds(exc: BaseException) -> float | None:
+    """Extract numeric Retry-After seconds from an SDK exception response if present."""
+    for resp_attr in ("raw_response", "response"):
+        raw_resp = getattr(exc, resp_attr, None)
+        headers = getattr(raw_resp, "headers", None) if raw_resp is not None else None
+        if headers and hasattr(headers, "get"):
+            raw_header = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_header is not None:
+                try:
+                    return float(str(raw_header).strip())
+                except ValueError:
+                    pass
+    return None
+
+
+def _is_non_retryable_rate_limit(exc: BaseException, *, retry_delay_cap: float = 10.0) -> bool:
+    """Return True when a 429 indicates exhausted quota or an impractical retry wait."""
+    retry_after = _extract_retry_after_seconds(exc)
+    if retry_after is not None and retry_after > retry_delay_cap:
         return True
-    status_code = _extract_status_code(exc)
-    return status_code in (408, 504)
+
+    lowered = str(exc).lower()
+    exhausted_cues = (
+        "per day",
+        "daily",
+        "limit: 0",
+        "exceeded your current quota",
+    )
+    if any(cue in lowered for cue in exhausted_cues):
+        return True
+
+    if re.search(r"retry in\s*(?:\d+\s*h|\d+\s*m(?!s))", lowered):
+        return True
+
+    return False
 
 
-def _is_transient_exception(exc: Exception) -> bool:
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Return True if an exception or its wrapped cause represents a timeout."""
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, (TimeoutError, httpx2.TimeoutException)) or type(item).__name__ == "APITimeoutError":
+            return True
+        if _extract_status_code(item) in (408, 504):
+            return True
+    return False
+
+
+def _is_transient_exception(exc: BaseException) -> bool:
     """Return True when an exception is safe to retry (429/5xx/timeouts/network)."""
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx2.TimeoutException, httpx2.TransportError)):
-        return True
-    status_code = _extract_status_code(exc)
-    if status_code is not None:
-        return status_code in _TRANSIENT_STATUS_CODES
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, (TimeoutError, ConnectionError, OSError, httpx2.TimeoutException, httpx2.TransportError)):
+            return True
+        if type(item).__name__ in ("APITimeoutError", "APIConnectionError"):
+            return True
+        status_code = _extract_status_code(item)
+        if status_code == 429:
+            return not _is_non_retryable_rate_limit(item)
+        if status_code is not None:
+            return status_code in _TRANSIENT_STATUS_CODES
     return False
 
 
@@ -172,9 +230,14 @@ class GeminiResearchProvider:
             )
         if self._client_factory is not None:
             return self._client_factory(self._settings.gemini_api_key)
+        # Disable SDK-internal retries so GeminiResearchProvider enforces bounded timeouts/retries
+        # and does not sleep synchronously on multi-hour 429 Retry-After headers.
         return genai.Client(
             api_key=self._settings.gemini_api_key,
-            http_options={"timeout": self._settings.timeout_ms},
+            http_options={
+                "timeout": self._settings.timeout_ms,
+                "retry_options": {"attempts": 1},
+            },
         )
 
     def _execute_with_retry(self, operation: Callable[[], Any]) -> Any:
@@ -206,6 +269,23 @@ class GeminiResearchProvider:
                 "Gemini API authentication failed. Please verify your GEMINI_API_KEY in .env."
             )
 
+        if status_code == 429:
+            safe_detail = _sanitize_error_text(str(exc), self._settings.gemini_api_key)
+            if _is_non_retryable_rate_limit(exc):
+                hint_match = re.search(r"limit:\s*[^)\n]+", safe_detail, re.IGNORECASE)
+                retry_match = re.search(r"retry in\s+[0-9hms]+", safe_detail, re.IGNORECASE)
+                details = "; ".join(
+                    part for part in (hint_match.group(0) if hint_match else "", retry_match.group(0) if retry_match else "") if part
+                )
+                suffix = f" ({details})" if details else ""
+                return GeminiRateLimitError(
+                    f"Gemini API quota or rate limit exceeded for model '{self.model}'{suffix}. "
+                    "Wait for quota reset, upgrade your tier, or switch GEMINI_MODEL in .env."
+                )
+            return GeminiRateLimitError(
+                f"Gemini API rate limit exceeded for model '{self.model}'. Please wait and try again."
+            )
+
         if during_model_check:
             if status_code == 404:
                 return ModelUnavailableError(
@@ -224,10 +304,6 @@ class GeminiResearchProvider:
             return ResearchGenerationError(
                 f"Gemini API request timed out after {self._settings.gemini_timeout_seconds:g}s. "
                 "Please try again."
-            )
-        if status_code == 429:
-            return ResearchGenerationError(
-                "Gemini API rate limit or quota exceeded. Please wait and try again."
             )
         if status_code == 400:
             return ResearchGenerationError(

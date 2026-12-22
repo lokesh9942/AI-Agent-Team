@@ -11,6 +11,7 @@ from app.agents.models import (
     InvalidQuestionError,
     InvalidWorkflowTypeError,
     InvalidWritingStyleError,
+    GeminiRateLimitError,
     MissingAPIKeyError,
     MissingSearchAPIKeyError,
     ModelUnavailableError,
@@ -173,6 +174,11 @@ def _classify_research_error(exc: Exception) -> tuple[str, str]:
         return (
             "model_unavailable",
             "Check GEMINI_MODEL in .env and ensure your Gemini API key can access that model.",
+        )
+    if isinstance(exc, GeminiRateLimitError):
+        return (
+            "rate_limit_exceeded",
+            "Wait for Gemini quota reset or switch GEMINI_MODEL in .env and retry.",
         )
     if isinstance(exc, InvalidQuestionError):
         return (

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import httpx2
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
@@ -15,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 from google.genai import errors as genai_errors  # noqa: E402
 
 from app.agents import (  # noqa: E402
+    GeminiRateLimitError,
     ModelUnavailableError,
     ResearchAgent,
     ResearchGenerationError,
@@ -120,7 +123,10 @@ class TestGeminiDay8Integration(unittest.TestCase):
         with patch("app.services.gemini_client.genai.Client", side_effect=fake_genai_client):
             report = ResearchAgent(provider=provider).research("How do neural networks learn?")
 
-        self.assertEqual(captured_http_options, [{"timeout": 25000}])
+        self.assertEqual(
+            captured_http_options,
+            [{"timeout": 25000, "retry_options": {"attempts": 1}}],
+        )
         kwargs = fake_client.interactions.calls[0]
         self.assertEqual(kwargs["timeout"], 25.0)
         self.assertEqual(
@@ -221,20 +227,60 @@ class TestGeminiDay8Integration(unittest.TestCase):
         self.assertEqual(sleep_calls, [0.25, 0.5])
         self.assertIn("timed out after 12s", str(timeout_ctx.exception).lower())
 
-        # Exhausted 429 rate limits
-        err_429 = genai_errors.APIError(429, {"error": {"message": "Quota exceeded"}}, None)
+        # Exhausted 429 burst rate limits retry with backoff, then raise GeminiRateLimitError
+        err_429_burst = genai_errors.APIError(
+            429,
+            {"error": {"message": "Burst rate limit exceeded; retry in 500ms"}},
+            None,
+        )
+        burst_sleeps: list[float] = []
         rate_client = _SequenceClient(
             model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
-            interaction_outcomes=[err_429, err_429, err_429],
+            interaction_outcomes=[err_429_burst, err_429_burst, err_429_burst],
         )
         provider_429 = GeminiResearchProvider(
             settings=settings,
             client_factory=lambda _key: rate_client,
-            sleep_fn=lambda _: None,
+            sleep_fn=burst_sleeps.append,
         )
-        with self.assertRaises(ResearchGenerationError) as rate_ctx:
+        with self.assertRaises(GeminiRateLimitError) as rate_ctx:
             ResearchAgent(provider=provider_429).research("Explain backpropagation")
+        self.assertEqual(len(rate_client.interactions.calls), 3)
+        self.assertEqual(burst_sleeps, [0.25, 0.5])
         self.assertIn("rate limit", str(rate_ctx.exception).lower())
+
+        # Daily quota exhaustion or large Retry-After fails fast WITHOUT retrying or sleeping!
+        secret_key = settings.gemini_api_key or ""
+        daily_resp = SimpleNamespace(status_code=429, headers={"Retry-After": "69756"})
+        err_429_daily = genai_errors.APIError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        f"Rate limit exceeded for model gemini-4-hydrogen using {secret_key} "
+                        "(limit: 20 requests per day on Free Tier). Please retry in 19h22m7s."
+                    )
+                }
+            },
+            daily_resp,
+        )
+        daily_sleeps: list[float] = []
+        daily_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[err_429_daily],
+        )
+        provider_daily = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _key: daily_client,
+            sleep_fn=daily_sleeps.append,
+        )
+        with self.assertRaises(GeminiRateLimitError) as daily_ctx:
+            ResearchAgent(provider=provider_daily).research("Explain backpropagation")
+        self.assertEqual(len(daily_client.interactions.calls), 1)
+        self.assertEqual(daily_sleeps, [])
+        self.assertIn("gemini-4-hydrogen", str(daily_ctx.exception))
+        self.assertIn("20 requests per day", str(daily_ctx.exception))
+        self.assertNotIn(secret_key, str(daily_ctx.exception))
 
     def test_parses_fenced_json_and_rejects_empty_failed_or_malformed_responses(self) -> None:
         settings = Settings(gemini_api_key="test-fake-key", gemini_max_retries=0)
@@ -307,6 +353,113 @@ class TestGeminiDay8Integration(unittest.TestCase):
         )
         with self.assertRaises(ResearchGenerationError):
             ResearchAgent(provider=_FakeProviderReturning(dup_headings)).research("Explain SQL")
+
+    def test_real_genai_client_disables_sdk_retries_for_models_and_interactions(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-2.5-flash",
+            gemini_timeout_seconds=12.0,
+            gemini_max_retries=0,
+        )
+        provider = GeminiResearchProvider(settings=settings)
+        client = provider._build_client()
+        try:
+            self.assertEqual(client._api_client._http_options.retry_options.attempts, 1)
+            self.assertEqual(client._api_client._retry.stop.max_attempt_number, 1)
+            retry_config = client.interactions.sdk_configuration.retry_config
+            self.assertEqual(retry_config.max_retries, 0)
+            self.assertEqual(client.interactions.sdk_configuration.timeout_ms, 12000)
+            self.assertIs(client._api_client._httpx_client, client.interactions.sdk_configuration.client)
+
+            model_calls: list[str] = []
+            interaction_calls: list[str] = []
+
+            def fake_transport_send(request: Any, **kwargs: Any) -> Any:
+                url = str(request.url)
+                if "/interactions" in url:
+                    interaction_calls.append(url)
+                    return httpx2.Response(
+                        429,
+                        headers={"Retry-After": "69756", "Content-Type": "application/json"},
+                        json={"error": {"code": "too_many_requests", "message": "Quota exceeded"}},
+                        request=request,
+                    )
+                model_calls.append(url)
+                if len(model_calls) == 1:
+                    return httpx2.Response(
+                        503,
+                        headers={"Content-Type": "application/json"},
+                        json={"error": {"code": 503, "message": "Unavailable"}},
+                        request=request,
+                    )
+                return httpx2.Response(
+                    200,
+                    headers={"Content-Type": "application/json"},
+                    json={"name": "models/gemini-2.5-flash"},
+                    request=request,
+                )
+
+            client._api_client._httpx_client.send = fake_transport_send
+
+            # models.get makes strictly 1 HTTP attempt (no SDK retry on 503)
+            with self.assertRaises(ModelUnavailableError):
+                provider.verify_model_availability(client)
+            self.assertEqual(len(model_calls), 1)
+
+            # Second call succeeds on models.get, then interactions.create gets 429 Retry-After: 69756
+            # and fails immediately after 1 HTTP attempt without sleeping.
+            provider_no_retry = GeminiResearchProvider(
+                settings=settings,
+                client_factory=lambda _k: client,
+            )
+            with self.assertRaises(GeminiRateLimitError):
+                ResearchAgent(provider=provider_no_retry).research("Explain HTTP retries")
+            self.assertEqual(len(model_calls), 2)
+            self.assertEqual(len(interaction_calls), 1)
+        finally:
+            client.close()
+
+    def test_provider_retries_wrapped_interaction_timeout_and_raises_timeout_message(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-2.5-flash",
+            gemini_timeout_seconds=12.0,
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.25,
+        )
+        sleeps: list[float] = []
+        provider = GeminiResearchProvider(settings=settings, sleep_fn=sleeps.append)
+        client = provider._build_client()
+        interaction_calls = 0
+
+        def fake_transport_send(request: Any, **kwargs: Any) -> Any:
+            nonlocal interaction_calls
+            if "/interactions" in str(request.url):
+                interaction_calls += 1
+                raise httpx2.ReadTimeout("timed out waiting for upstream", request=request)
+            return httpx2.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                json={"name": "models/gemini-2.5-flash"},
+                request=request,
+            )
+
+        try:
+            client._api_client._httpx_client.send = fake_transport_send
+            provider_with_real_client = GeminiResearchProvider(
+                settings=settings,
+                client_factory=lambda _k: client,
+                sleep_fn=sleeps.append,
+            )
+            with self.assertRaises(ResearchGenerationError) as ctx:
+                ResearchAgent(provider=provider_with_real_client).research("Explain timeouts")
+
+            # 1 initial attempt + 1 provider retry = 2 total HTTP calls (0 SDK-internal retries)
+            self.assertEqual(interaction_calls, 2)
+            self.assertEqual(sleeps, [0.25])
+            self.assertIn("timed out after 12s", str(ctx.exception).lower())
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

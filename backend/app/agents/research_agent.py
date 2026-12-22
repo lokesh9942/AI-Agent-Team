@@ -7,6 +7,7 @@ from app.agents.base import BaseResearchProvider, BaseSearchProvider
 from app.agents.models import (
     AgentRole,
     EmptySearchResultsError,
+    GeminiRateLimitError,
     InvalidQuestionError,
     MissingAPIKeyError,
     MissingSearchAPIKeyError,
@@ -19,7 +20,6 @@ from app.agents.models import (
     validate_question_text,
 )
 from app.core.config import Settings, get_settings
-from app.services.gemini_client import GeminiResearchProvider
 from app.services.web_search import (
     TavilySearchProvider,
     is_valid_http_url,
@@ -44,8 +44,13 @@ class ResearchAgent:
         settings: Settings | None = None,
         search_provider: BaseSearchProvider | None = None,
     ) -> None:
-        self._settings = settings
+        from app.services.gemini_client import GeminiResearchProvider
+
         selected_provider = provider if provider is not None else GeminiResearchProvider(settings=settings)
+        effective_settings = settings
+        if effective_settings is None and isinstance(selected_provider, GeminiResearchProvider):
+            effective_settings = selected_provider._settings
+        self._settings = effective_settings
         if not isinstance(selected_provider, BaseResearchProvider):
             raise TypeError(
                 "provider must implement generate_research(question: str, context: str = '') -> ResearchReport."
@@ -55,11 +60,12 @@ class ResearchAgent:
                 "search_provider must implement search(query: str, max_results: int | None = None) -> list[ResearchSource]."
             )
         self.provider: BaseResearchProvider = selected_provider
+        self._provider_is_gemini = isinstance(selected_provider, GeminiResearchProvider)
         self._search_explicitly_provided = search_provider is not None
         self.search_provider: BaseSearchProvider = (
             search_provider
             if search_provider is not None
-            else TavilySearchProvider(settings=settings)
+            else TavilySearchProvider(settings=effective_settings)
         )
 
     def validate_question(self, question: str) -> str:
@@ -83,8 +89,11 @@ class ResearchAgent:
             return use_web_search
         if self._search_explicitly_provided:
             return True
-        effective_settings = self._settings if self._settings is not None else get_settings()
-        return effective_settings.has_search_api_key
+        if self._settings is not None:
+            return self._settings.has_search_api_key
+        if not self._provider_is_gemini:
+            return False
+        return get_settings().has_search_api_key
 
     def _run_web_search(
         self,
@@ -127,6 +136,8 @@ class ResearchAgent:
         """Retrieve optional web sources, generate a structured report, and validate citations."""
         cleaned_question = self.validate_question(question)
         cleaned_context = self.validate_context(context)
+
+        from app.services.gemini_client import GeminiResearchProvider
 
         # Fail fast if Gemini credentials are missing before calling external web search APIs.
         if (
@@ -174,6 +185,7 @@ class ResearchAgent:
             InvalidQuestionError,
             MissingAPIKeyError,
             ModelUnavailableError,
+            GeminiRateLimitError,
             ResearchGenerationError,
             WebSearchError,
         ):

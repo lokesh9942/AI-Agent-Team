@@ -76,7 +76,8 @@ class TestWorkflowAPIEndpoints(unittest.TestCase):
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         clean_env = os.environ.copy()
-        clean_env.pop("GEMINI_API_KEY", None)
+        clean_env["GEMINI_API_KEY"] = ""
+        clean_env["TAVILY_API_KEY"] = ""
 
         cls.proc = subprocess.Popen(
             [

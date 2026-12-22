@@ -3,9 +3,10 @@
 import inspect
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.agents import (
+    GeminiRateLimitError,
     InvalidQuestionError,
     MissingAPIKeyError,
     MissingSearchAPIKeyError,
@@ -44,6 +45,12 @@ class ResearchRequest(BaseModel):
         description="Optional background context (for example, from a Team Manager workflow step).",
         examples=[""],
     )
+
+    @field_validator("context", mode="before")
+    @classmethod
+    def _coerce_null_context(cls, value: object) -> object:
+        """Accept JSON null for optional context as an empty string."""
+        return "" if value is None else value
     use_web_search: bool | None = Field(
         default=None,
         description=(
@@ -154,6 +161,7 @@ def build_research_response(
     responses={
         400: {"description": "Question, context, conversation_id, or search parameter is invalid."},
         404: {"description": "Specified conversation_id was not found."},
+        429: {"description": "Gemini API rate limit or daily quota exceeded."},
         500: {"description": "Saving the generated report or messages to the database failed."},
         502: {"description": "Web search API or Gemini report generation failed."},
         503: {"description": "Required API credentials are missing or the configured Gemini model is unavailable."},
@@ -199,6 +207,11 @@ def run_research(
     except SearchTimeoutError as exc:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=str(exc),
+        ) from exc
+    except GeminiRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(exc),
         ) from exc
     except (ResearchGenerationError, WebSearchError) as exc:

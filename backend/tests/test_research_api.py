@@ -5,26 +5,37 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from fastapi import HTTPException  # noqa: E402
-
 from app.agents import (  # noqa: E402
+    GeminiRateLimitError,
+    MissingSearchAPIKeyError,
     ModelUnavailableError,
     ResearchAgent,
     ResearchGenerationError,
     ResearchReport,
     ResearchSection,
+    ResearchSource,
+    SearchTimeoutError,
+    WebSearchError,
 )
-from app.api.research import ResearchRequest, run_research  # noqa: E402
+from app.api.research import ResearchRequest, get_research_agent, run_research  # noqa: E402
+from app.core.config import Settings  # noqa: E402
+from app.db import reset_database_cache  # noqa: E402
+from app.main import app  # noqa: E402
 
 
 def _get_free_port() -> int:
@@ -65,6 +76,36 @@ class _FailingResearchProvider:
         raise ResearchGenerationError("Upstream Gemini failure.")
 
 
+class _RateLimitedProvider:
+    def generate_research(self, question: str, context: str = "") -> ResearchReport:
+        del question, context
+        raise GeminiRateLimitError(
+            "Gemini API quota or rate limit exceeded for model 'gemini-4-hydrogen'."
+        )
+
+
+class _FakeSearchProvider:
+    def search(self, query: str, max_results: int | None = None) -> list[ResearchSource]:
+        del query, max_results
+        return [
+            ResearchSource(
+                title="OpenStax Biology",
+                url="https://openstax.org/books/biology-2e/pages/8-1-overview-of-photosynthesis",
+                description="Overview of light-dependent reactions and Calvin cycle.",
+                provider="tavily",
+            )
+        ]
+
+
+class _FailingSearchProvider:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def search(self, query: str, max_results: int | None = None) -> list[ResearchSource]:
+        del query, max_results
+        raise self._exc
+
+
 class TestResearchAPIEndpoints(unittest.TestCase):
     """Tests for POST /research and backward compatibility of /health and /plan."""
 
@@ -80,7 +121,8 @@ class TestResearchAPIEndpoints(unittest.TestCase):
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         clean_env = os.environ.copy()
-        clean_env.pop("GEMINI_API_KEY", None)
+        clean_env["GEMINI_API_KEY"] = ""
+        clean_env["TAVILY_API_KEY"] = ""
 
         cls.proc = subprocess.Popen(
             [
@@ -195,6 +237,120 @@ class TestResearchAPIEndpoints(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx_502:
             run_research(ResearchRequest(question="Explain TCP/IP"), agent=failing_agent)
         self.assertEqual(ctx_502.exception.status_code, 502)
+
+        rate_agent = ResearchAgent(provider=_RateLimitedProvider())
+        with self.assertRaises(HTTPException) as ctx_429:
+            run_research(ResearchRequest(question="Explain TCP/IP"), agent=rate_agent)
+        self.assertEqual(ctx_429.exception.status_code, 429)
+        self.assertIn("quota", str(ctx_429.exception.detail).lower())
+
+    def test_research_http_validation_web_search_persistence_and_error_codes(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        db_path = Path(tmpdir.name) / "research_api_test.db"
+        db_url = f"sqlite:///{db_path.as_posix()}"
+
+        try:
+            with patch.dict(os.environ, {"DATABASE_URL": db_url}):
+                reset_database_cache()
+                with TestClient(app) as client:
+                    # Validation checks: out-of-range max_search_results -> 422, missing question -> 422
+                    self.assertEqual(
+                        client.post(
+                            "/research",
+                            json={"question": "Explain Photosynthesis", "max_search_results": 0},
+                        ).status_code,
+                        422,
+                    )
+                    self.assertEqual(client.post("/research", json={}).status_code, 422)
+
+                    # 1. Valid request with context=null, web search enabled, and history persistence
+                    agent_web = ResearchAgent(
+                        provider=_MockResearchProvider(),
+                        search_provider=_FakeSearchProvider(),
+                    )
+                    app.dependency_overrides[get_research_agent] = lambda: agent_web
+                    resp_web = client.post(
+                        "/research",
+                        json={
+                            "question": "How does photosynthesis work?",
+                            "context": None,
+                            "use_web_search": True,
+                            "max_search_results": 3,
+                            "save_to_history": True,
+                        },
+                    )
+                    self.assertEqual(resp_web.status_code, 200)
+                    web_data = resp_web.json()
+                    self.assertEqual(web_data["title"], "Overview of Neural Networks")
+                    self.assertTrue(web_data["web_search_used"])
+                    self.assertEqual(web_data["knowledge_basis"], "web_search_and_gemini")
+                    self.assertEqual(len(web_data["sources"]), 1)
+                    self.assertEqual(
+                        web_data["sources"][0]["url"],
+                        "https://openstax.org/books/biology-2e/pages/8-1-overview-of-photosynthesis",
+                    )
+                    self.assertTrue(web_data["saved_to_history"])
+                    self.assertIsNotNone(web_data["research_id"])
+                    hist = client.get(f"/history/{web_data['research_id']}")
+                    self.assertEqual(hist.status_code, 200)
+
+                    # 2. Valid request with web search explicitly disabled
+                    resp_no_web = client.post(
+                        "/research",
+                        json={
+                            "question": "Explain neural networks",
+                            "use_web_search": False,
+                            "save_to_history": False,
+                        },
+                    )
+                    self.assertEqual(resp_no_web.status_code, 200)
+                    self.assertFalse(resp_no_web.json()["web_search_used"])
+                    self.assertEqual(resp_no_web.json()["sources"], [])
+                    self.assertFalse(resp_no_web.json()["saved_to_history"])
+
+                    # 3. Gemini 429 rate limit maps cleanly to HTTP 429
+                    app.dependency_overrides[get_research_agent] = lambda: ResearchAgent(
+                        provider=_RateLimitedProvider()
+                    )
+                    resp_429 = client.post("/research", json={"question": "Explain neural networks"})
+                    self.assertEqual(resp_429.status_code, 429)
+                    self.assertIn("gemini-4-hydrogen", resp_429.json()["detail"])
+
+                    # 4. Tavily failure mappings -> 503, 504, 502
+                    for err, expected_status in (
+                        (MissingSearchAPIKeyError("TAVILY_API_KEY missing"), 503),
+                        (SearchTimeoutError("Search timed out after 15s"), 504),
+                        (WebSearchError("Search upstream 403"), 502),
+                    ):
+                        app.dependency_overrides[get_research_agent] = lambda e=err: ResearchAgent(
+                            provider=_MockResearchProvider(),
+                            search_provider=_FailingSearchProvider(e),
+                            settings=Settings(gemini_api_key="fake-key"),
+                        )
+                        fail_resp = client.post(
+                            "/research",
+                            json={"question": "Explain photosynthesis", "use_web_search": True},
+                        )
+                        self.assertEqual(fail_resp.status_code, expected_status)
+        finally:
+            app.dependency_overrides.clear()
+            reset_database_cache()
+            tmpdir.cleanup()
+
+    def test_services_package_imports_cleanly_without_circular_import(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app.services; from app.services import GeminiResearchProvider, TavilySearchProvider; print('OK')",
+            ],
+            cwd=str(BACKEND_DIR),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK", proc.stdout)
 
 
 if __name__ == "__main__":

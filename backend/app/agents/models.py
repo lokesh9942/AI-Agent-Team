@@ -47,6 +47,10 @@ class ResearchGenerationError(ResearchAgentError):
     """Raised when generating or parsing a structured research report fails."""
 
 
+class GeminiRateLimitError(ResearchGenerationError):
+    """Raised when Gemini API rate limits or daily quota are exceeded."""
+
+
 class WebSearchError(ResearchAgentError):
     """Base exception for errors raised during web search retrieval."""
 
