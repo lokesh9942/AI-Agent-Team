@@ -333,6 +333,11 @@ class WriterAgent:
             conclusion=" ".join(report.conclusion.split()),
             mode=report.mode,
             model=report.model,
+            sources=list(report.sources),
+            knowledge_basis=report.knowledge_basis,
+            web_search_used=bool(report.web_search_used),
+            sources_opened_verified=bool(report.sources_opened_verified),
+            source_verification_note=report.source_verification_note,
         )
 
     def validate_style(self, style: WritingStyle | str) -> WritingStyle:

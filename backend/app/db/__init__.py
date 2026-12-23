@@ -17,6 +17,7 @@ from app.db.models import (
     ConversationORM,
     MessageRole,
     ResearchHistoryORM,
+    WorkflowSnapshotORM,
 )
 from app.db.repository import (
     MAX_MESSAGE_CONTENT_LENGTH,
@@ -44,6 +45,7 @@ __all__ = [
     "MessageRole",
     "RecordNotFoundError",
     "ResearchHistoryORM",
+    "WorkflowSnapshotORM",
     "compute_research_content_hash",
     "ensure_utc",
     "get_db_session",

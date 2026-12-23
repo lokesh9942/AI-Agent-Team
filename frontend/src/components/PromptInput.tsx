@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Compass, Globe, Layers, Loader2, Send, Sparkles } from "lucide-react";
 import type { ExecutionMode, WebSearchToggle, WorkflowTypeOption } from "../types/api";
+import { MAX_QUESTION_LENGTH, validatePromptQuestion } from "../utils/workspaceState";
 
 interface PromptInputProps {
   value: string;
@@ -12,6 +13,8 @@ interface PromptInputProps {
   webSearch: WebSearchToggle;
   onWebSearchChange: (next: WebSearchToggle) => void;
   isSubmitting: boolean;
+  isLoadingThread?: boolean;
+  focusTrigger?: number;
   onSubmit: (question: string) => void;
   onPreviewPlan: (question: string) => void;
 }
@@ -37,11 +40,14 @@ export function PromptInput({
   webSearch,
   onWebSearchChange,
   isSubmitting,
+  isLoadingThread = false,
+  focusTrigger = 0,
   onSubmit,
   onPreviewPlan,
 }: PromptInputProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isBusy = isSubmitting || isLoadingThread;
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -50,18 +56,25 @@ export function PromptInput({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [value]);
 
+  useEffect(() => {
+    if (focusTrigger > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusTrigger]);
+
   const validatePrompt = (): string | null => {
-    const trimmed = value.trim();
-    if (!trimmed) {
-      setValidationError("Please enter a research or study question before sending.");
+    const check = validatePromptQuestion(value);
+    if (check.error || !check.value) {
+      setValidationError(check.error ?? "Please enter a valid question.");
       textareaRef.current?.focus();
       return null;
     }
     setValidationError(null);
-    return trimmed;
+    return check.value;
   };
 
   const handleSend = () => {
+    if (isBusy) return;
     const trimmed = validatePrompt();
     if (trimmed) {
       onSubmit(trimmed);
@@ -69,6 +82,7 @@ export function PromptInput({
   };
 
   const handlePlan = () => {
+    if (isBusy) return;
     const trimmed = validatePrompt();
     if (trimmed) {
       onPreviewPlan(trimmed);
@@ -78,7 +92,7 @@ export function PromptInput({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!isSubmitting) {
+      if (!isBusy) {
         handleSend();
       }
     }
@@ -98,7 +112,7 @@ export function PromptInput({
               <button
                 type="button"
                 onClick={() => onModeChange("research")}
-                disabled={isSubmitting}
+                disabled={isBusy}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${
                   mode === "research"
                     ? "bg-indigo-600 text-white shadow-xs"
@@ -111,7 +125,7 @@ export function PromptInput({
               <button
                 type="button"
                 onClick={() => onModeChange("workflow")}
-                disabled={isSubmitting}
+                disabled={isBusy}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${
                   mode === "workflow"
                     ? "bg-indigo-600 text-white shadow-xs"
@@ -137,7 +151,7 @@ export function PromptInput({
                   key={option}
                   type="button"
                   onClick={() => onWebSearchChange(option)}
-                  disabled={isSubmitting}
+                  disabled={isBusy}
                   className={`rounded-lg px-2 py-1 capitalize transition ${
                     webSearch === option
                       ? "bg-slate-800 font-medium text-emerald-300"
@@ -150,9 +164,20 @@ export function PromptInput({
             </div>
           </div>
 
-          <span className="hidden text-[11px] text-slate-500 md:inline">
-            Enter to send · Shift+Enter for new line
-          </span>
+          <div className="hidden items-center gap-2 text-[11px] text-slate-500 md:inline-flex">
+            {value.trim().length > 1600 && (
+              <span
+                className={
+                  value.trim().replace(/\s+/g, " ").length > MAX_QUESTION_LENGTH
+                    ? "font-mono text-rose-400"
+                    : "font-mono text-amber-300"
+                }
+              >
+                {value.trim().replace(/\s+/g, " ").length}/{MAX_QUESTION_LENGTH}
+              </span>
+            )}
+            <span>Enter to send · Shift+Enter for new line</span>
+          </div>
         </div>
 
         {/* Workflow Scope Selector (only when Team Workflow mode is selected) */}
@@ -169,7 +194,7 @@ export function PromptInput({
                   key={opt.label}
                   type="button"
                   onClick={() => onWorkflowTypeChange(opt.value)}
-                  disabled={isSubmitting}
+                  disabled={isBusy}
                   className={`rounded-lg px-2 py-1 text-[11px] transition ${
                     workflowType === opt.value
                       ? "bg-slate-800 font-medium text-indigo-300"
@@ -184,7 +209,7 @@ export function PromptInput({
             <button
               type="button"
               onClick={handlePlan}
-              disabled={isSubmitting}
+              disabled={isBusy}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-indigo-500/40 hover:bg-slate-800 hover:text-indigo-200 disabled:opacity-60"
             >
               <Compass className="h-3 w-3 text-indigo-400" />
@@ -207,12 +232,12 @@ export function PromptInput({
             value={value}
             onChange={(e) => {
               onChange(e.target.value);
-              if (validationError && e.target.value.trim()) {
+              if (validationError && !validatePromptQuestion(e.target.value).error) {
                 setValidationError(null);
               }
             }}
             onKeyDown={handleKeyDown}
-            disabled={isSubmitting}
+            disabled={isBusy}
             placeholder="Ask a research or study question (e.g., How does photosynthesis work?)..."
             aria-label="Research question input"
             className="max-h-44 min-h-[48px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none disabled:opacity-60"
@@ -221,7 +246,7 @@ export function PromptInput({
           <button
             type="button"
             onClick={handleSend}
-            disabled={isSubmitting}
+            disabled={isBusy}
             aria-label="Send research question"
             className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
           >

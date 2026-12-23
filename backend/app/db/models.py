@@ -143,3 +143,41 @@ class ConversationMessageORM(Base):
     )
 
     conversation: Mapped[ConversationORM] = relationship(back_populates="messages")
+    workflow_snapshot: Mapped["WorkflowSnapshotORM | None"] = relationship(
+        back_populates="message",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+
+
+class WorkflowSnapshotORM(Base):
+    """Persistent workflow metadata (study notes, review scorecard, stages) for a message."""
+
+    __tablename__ = "workflow_snapshots"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    message_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("conversation_messages.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    research_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("research_history.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    workflow_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+    message: Mapped[ConversationMessageORM] = relationship(back_populates="workflow_snapshot")

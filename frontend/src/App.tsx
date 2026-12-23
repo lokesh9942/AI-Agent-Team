@@ -27,6 +27,7 @@ import type {
   PlanResponse,
   ResearchHistoryItem,
   WebSearchToggle,
+  WorkflowResponse,
   WorkflowTypeOption,
 } from "./types/api";
 import {
@@ -41,8 +42,21 @@ import {
   fromWorkflowResponse,
   type ProgressTrackerState,
 } from "./utils/workflowProgress";
+import {
+  findMatchingAssistantMessageId,
+  omitRecordKey,
+  removeDeletedReportFromMessages,
+} from "./utils/workspaceState";
 
 type WorkspaceView = "dashboard" | "workspace";
+
+interface SelectConversationOptions {
+  preserveError?: boolean;
+  preserveProgress?: boolean;
+  recentWorkflow?: WorkflowResponse | null;
+}
+
+const SIDEBAR_PAGE_SIZE = 40;
 
 function webSearchParam(toggle: WebSearchToggle): boolean | null {
   if (toggle === "on") return true;
@@ -64,15 +78,20 @@ export function App() {
   const [healthInfo, setHealthInfo] = useState<HealthResponse | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationsTotal, setConversationsTotal] = useState<number | null>(null);
+  const [conversationsHasMore, setConversationsHasMore] = useState(false);
   const [historyItems, setHistoryItems] = useState<ResearchHistoryItem[]>([]);
   const [historyTotal, setHistoryTotal] = useState<number | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
   const [isLoadingSidebar, setIsLoadingSidebar] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [sidebarError, setSidebarError] = useState<string | null>(null);
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [activeConversationTitle, setActiveConversationTitle] = useState<string | null>(null);
   const [activeMessages, setActiveMessages] = useState<ConversationMessage[] | null>(null);
   const [linkedReportsById, setLinkedReportsById] = useState<Record<string, ResearchHistoryItem>>({});
+  const [workflowsByMessageId, setWorkflowsByMessageId] = useState<Record<string, WorkflowResponse>>({});
+  const [workflowsByResearchId, setWorkflowsByResearchId] = useState<Record<string, WorkflowResponse>>({});
 
   const [selectedHistoryReport, setSelectedHistoryReport] = useState<ResearchHistoryItem | null>(null);
   const [sessionTurns, setSessionTurns] = useState<ThreadTurn[]>([]);
@@ -82,6 +101,7 @@ export function App() {
   );
 
   const [questionInput, setQuestionInput] = useState("");
+  const [focusComposerCount, setFocusComposerCount] = useState(0);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("research");
   const [workflowType, setWorkflowType] = useState<WorkflowTypeOption | null>(null);
   const [webSearch, setWebSearch] = useState<WebSearchToggle>("auto");
@@ -95,15 +115,17 @@ export function App() {
     try {
       const [healthResult, convResult, histResult] = await Promise.all([
         checkHealth(),
-        listConversations(40, 0),
-        listHistory(40, 0),
+        listConversations(SIDEBAR_PAGE_SIZE, 0),
+        listHistory(SIDEBAR_PAGE_SIZE, 0),
       ]);
       setBackendOnline(healthResult.status === "ok");
       setHealthInfo(healthResult);
       setConversations(convResult.items);
       setConversationsTotal(convResult.total);
+      setConversationsHasMore(convResult.has_more);
       setHistoryItems(histResult.items);
       setHistoryTotal(histResult.total);
+      setHistoryHasMore(histResult.has_more);
     } catch (err) {
       setBackendOnline(false);
       setHealthInfo(null);
@@ -114,6 +136,48 @@ export function App() {
       setIsLoadingSidebar(false);
     }
   }, []);
+
+  const handleLoadMoreConversations = async () => {
+    if (isLoadingMore || !conversationsHasMore) return;
+    setIsLoadingMore(true);
+    try {
+      const nextPage = await listConversations(SIDEBAR_PAGE_SIZE, conversations.length);
+      setConversations((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const extra = nextPage.items.filter((item) => !seen.has(item.id));
+        return [...prev, ...extra];
+      });
+      setConversationsTotal(nextPage.total);
+      setConversationsHasMore(nextPage.has_more);
+    } catch (err) {
+      setSidebarError(
+        err instanceof Error ? err.message : "Unable to load older conversations."
+      );
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
+  const handleLoadMoreHistory = async () => {
+    if (isLoadingMore || !historyHasMore) return;
+    setIsLoadingMore(true);
+    try {
+      const nextPage = await listHistory(SIDEBAR_PAGE_SIZE, historyItems.length);
+      setHistoryItems((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const extra = nextPage.items.filter((item) => !seen.has(item.id));
+        return [...prev, ...extra];
+      });
+      setHistoryTotal(nextPage.total);
+      setHistoryHasMore(nextPage.has_more);
+    } catch (err) {
+      setSidebarError(
+        err instanceof Error ? err.message : "Unable to load older research reports."
+      );
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     void loadSidebarData();
@@ -131,10 +195,18 @@ export function App() {
     setRequestError(null);
   };
 
-  const handleSelectConversation = async (conversationId: string) => {
+  const handleSelectConversation = async (
+    conversationId: string,
+    options?: SelectConversationOptions
+  ) => {
     setActiveView("workspace");
     setIsLoadingThread(true);
-    setRequestError(null);
+    if (!options?.preserveError) {
+      setRequestError(null);
+    }
+    if (!options?.preserveProgress) {
+      setProgressTracker(createIdleProgressState());
+    }
     setSelectedHistoryReport(null);
     setPlanPreview(null);
     setSessionTurns([]);
@@ -143,6 +215,23 @@ export function App() {
       setActiveConversationId(detail.id);
       setActiveConversationTitle(detail.title);
       setActiveMessages(detail.messages);
+
+      const recentWorkflow = options?.recentWorkflow ?? null;
+      if (recentWorkflow) {
+        const matchedMsgId = findMatchingAssistantMessageId(
+          detail.messages,
+          recentWorkflow.research_id
+        );
+        if (matchedMsgId) {
+          setWorkflowsByMessageId((prev) => ({ ...prev, [matchedMsgId]: recentWorkflow }));
+        }
+        if (recentWorkflow.research_id) {
+          setWorkflowsByResearchId((prev) => ({
+            ...prev,
+            [recentWorkflow.research_id!]: recentWorkflow,
+          }));
+        }
+      }
 
       const researchIds = Array.from(
         new Set(
@@ -166,6 +255,13 @@ export function App() {
         for (const entry of fetched) {
           if (entry) mapped[entry[0]] = entry[1];
         }
+        if (recentWorkflow?.research_id && recentWorkflow.research_report && !mapped[recentWorkflow.research_id]) {
+          mapped[recentWorkflow.research_id] = {
+            ...recentWorkflow.research_report,
+            id: recentWorkflow.research_id,
+            created_at: new Date().toISOString(),
+          };
+        }
         setLinkedReportsById((prev) => ({ ...prev, ...mapped }));
       }
     } catch (err) {
@@ -179,6 +275,7 @@ export function App() {
     setActiveView("workspace");
     setIsLoadingThread(true);
     setRequestError(null);
+    setProgressTracker(createIdleProgressState());
     setActiveConversationId(null);
     setActiveConversationTitle(null);
     setActiveMessages(null);
@@ -205,6 +302,7 @@ export function App() {
     setSelectedHistoryReport(null);
     setPlanPreview(null);
     setSessionTurns([]);
+    setProgressTracker(createIdleProgressState());
     setRequestError(null);
   };
 
@@ -226,11 +324,40 @@ export function App() {
       await deleteHistoryItem(researchId);
       setHistoryItems((prev) => prev.filter((item) => item.id !== researchId));
       setHistoryTotal((prev) => (prev !== null ? Math.max(0, prev - 1) : null));
+      setLinkedReportsById((prev) => omitRecordKey(prev, researchId));
+      setWorkflowsByResearchId((prev) => omitRecordKey(prev, researchId));
+      setActiveMessages((prev) => removeDeletedReportFromMessages(prev, researchId));
       if (selectedHistoryReport?.id === researchId) {
         setSelectedHistoryReport(null);
       }
     } catch (err) {
       setRequestError(err instanceof Error ? err.message : "Failed to delete saved report.");
+    }
+  };
+
+  const persistNewConversationTurn = async (
+    question: string,
+    assistantContent: string,
+    researchId: string | null,
+    workflow: WorkflowResponse | null = null
+  ): Promise<{ conversation: ConversationSummary; assistantMessageId: string } | null> => {
+    let createdConv: ConversationSummary | null = null;
+    try {
+      createdConv = await createConversation(buildConversationTitle(question));
+      await addConversationMessage(createdConv.id, "user", question, null);
+      const assistantMsg = await addConversationMessage(
+        createdConv.id,
+        "assistant",
+        assistantContent,
+        researchId,
+        workflow
+      );
+      return { conversation: createdConv, assistantMessageId: assistantMsg.id };
+    } catch {
+      if (createdConv) {
+        await deleteConversation(createdConv.id).catch(() => {});
+      }
+      return null;
     }
   };
 
@@ -278,26 +405,23 @@ export function App() {
         setQuestionInput("");
 
         if (currentConvId) {
-          await handleSelectConversation(currentConvId);
+          await handleSelectConversation(currentConvId, {
+            preserveError: true,
+            preserveProgress: true,
+          });
         } else {
           // Create a persistent conversation only after backend generation succeeds.
-          let createdConvId: string | null = null;
-          try {
-            const conv = await createConversation(buildConversationTitle(question));
-            await addConversationMessage(conv.id, "user", question, null);
-            await addConversationMessage(
-              conv.id,
-              "assistant",
-              `${response.title}\n\n${response.conclusion}`,
-              response.research_id
-            );
-            createdConvId = conv.id;
-          } catch {
-            // Even if optional conversation creation fails, display the valid research response.
-          }
+          const persisted = await persistNewConversationTurn(
+            question,
+            `${response.title}\n\n${response.conclusion}`,
+            response.research_id
+          );
 
-          if (createdConvId) {
-            await handleSelectConversation(createdConvId);
+          if (persisted) {
+            await handleSelectConversation(persisted.conversation.id, {
+              preserveError: true,
+              preserveProgress: true,
+            });
           } else {
             setSessionTurns((prev) => [
               ...prev,
@@ -344,45 +468,63 @@ export function App() {
           wf.error || wf.recovery_hint || "Workflow failed before producing a report."
         );
         if (currentConvId) {
-          await handleSelectConversation(currentConvId);
+          await handleSelectConversation(currentConvId, {
+            preserveError: true,
+            preserveProgress: true,
+          });
         }
         await loadSidebarData();
         return;
       }
 
-      if (wf.execution_status === "partial_failure" && wf.error) {
-        setRequestError(wf.error);
+      const partialError =
+        wf.execution_status === "partial_failure" && wf.error ? wf.error : null;
+      if (partialError) {
+        setRequestError(partialError);
       }
 
       setQuestionInput("");
 
       if (currentConvId) {
-        await handleSelectConversation(currentConvId);
+        await handleSelectConversation(currentConvId, {
+          preserveError: Boolean(partialError),
+          preserveProgress: true,
+          recentWorkflow: wf,
+        });
       } else if (wf.research_report) {
-        // Keep live workflow card visible for rich stage & study-note details while persisting conv.
-        try {
-          const conv = await createConversation(buildConversationTitle(question));
-          await addConversationMessage(conv.id, "user", question, null);
-          await addConversationMessage(
-            conv.id,
-            "assistant",
-            wf.final_output?.markdown ?? wf.research_report.conclusion,
-            wf.research_id
-          );
-          setActiveConversationId(conv.id);
-          setActiveConversationTitle(conv.title);
-        } catch {
-          // Keep UI interactive with the generated response.
+        const persisted = await persistNewConversationTurn(
+          question,
+          wf.final_output?.markdown ?? wf.research_report.conclusion,
+          wf.research_id,
+          wf
+        );
+        if (persisted) {
+          setWorkflowsByMessageId((prev) => ({
+            ...prev,
+            [persisted.assistantMessageId]: wf,
+          }));
+          if (wf.research_id) {
+            setWorkflowsByResearchId((prev) => ({
+              ...prev,
+              [wf.research_id!]: wf,
+            }));
+          }
+          await handleSelectConversation(persisted.conversation.id, {
+            preserveError: Boolean(partialError),
+            preserveProgress: true,
+            recentWorkflow: wf,
+          });
+        } else {
+          setSessionTurns((prev) => [
+            ...prev,
+            {
+              id: `${Date.now()}`,
+              userQuestion: question,
+              report: wf.research_report,
+              workflow: wf,
+            },
+          ]);
         }
-        setSessionTurns((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}`,
-            userQuestion: question,
-            report: wf.research_report,
-            workflow: wf,
-          },
-        ]);
       } else if (wf.final_output) {
         setSessionTurns((prev) => [
           ...prev,
@@ -407,6 +549,12 @@ export function App() {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleStarterPrompt = (prompt: string) => {
+    setQuestionInput(prompt);
+    setActiveView("workspace");
+    setFocusComposerCount((prev) => prev + 1);
   };
 
   const dashboardStats = computeDashboardStats({
@@ -443,11 +591,16 @@ export function App() {
         isLoadingSidebar={isLoadingSidebar}
         sidebarError={sidebarError}
         onSelectConversation={(id) => void handleSelectConversation(id)}
-        onDeleteConversation={(id) => void handleDeleteConversation(id)}
+        onDeleteConversation={(id) => handleDeleteConversation(id)}
         onSelectHistoryItem={(id) => void handleSelectHistoryItem(id)}
-        onDeleteHistoryItem={(id) => void handleDeleteHistoryItem(id)}
+        onDeleteHistoryItem={(id) => handleDeleteHistoryItem(id)}
         onCreateConversation={handleCreateNamedConversation}
         onRefreshSidebar={() => void loadSidebarData()}
+        hasMoreConversations={conversationsHasMore}
+        hasMoreHistory={historyHasMore}
+        isLoadingMore={isLoadingMore}
+        onLoadMoreConversations={() => void handleLoadMoreConversations()}
+        onLoadMoreHistory={() => void handleLoadMoreHistory()}
       />
 
       {/* Main Content Area */}
@@ -540,6 +693,8 @@ export function App() {
               isLoadingData={isLoadingSidebar}
               selectedMode={executionMode}
               selectedWorkflowType={workflowType}
+              errorMessage={requestError}
+              onDismissError={() => setRequestError(null)}
               onRefreshDashboard={() => void loadSidebarData()}
               onSelectMode={(nextMode, nextWorkflowType) => {
                 setExecutionMode(nextMode);
@@ -547,7 +702,7 @@ export function App() {
               }}
               onSelectConversation={(id) => void handleSelectConversation(id)}
               onSelectHistoryItem={(id) => void handleSelectHistoryItem(id)}
-              onSelectStarterPrompt={(prompt) => setQuestionInput(prompt)}
+              onSelectStarterPrompt={handleStarterPrompt}
               onOpenStudio={() => setActiveView("workspace")}
             />
           ) : (
@@ -557,6 +712,8 @@ export function App() {
               sessionTurns={sessionTurns}
               selectedHistoryReport={selectedHistoryReport}
               linkedReportsById={linkedReportsById}
+              workflowsByMessageId={workflowsByMessageId}
+              workflowsByResearchId={workflowsByResearchId}
               progressTracker={progressTracker}
               planPreview={planPreview}
               isLoadingThread={isLoadingThread}
@@ -564,7 +721,7 @@ export function App() {
               activeMode={executionMode}
               errorMessage={requestError}
               onDismissError={() => setRequestError(null)}
-              onSelectStarterPrompt={(prompt) => setQuestionInput(prompt)}
+              onSelectStarterPrompt={handleStarterPrompt}
             />
           )}
         </main>
@@ -580,6 +737,8 @@ export function App() {
           webSearch={webSearch}
           onWebSearchChange={setWebSearch}
           isSubmitting={isSubmitting}
+          isLoadingThread={isLoadingThread}
+          focusTrigger={focusComposerCount}
           onSubmit={(q) => void handleSubmitQuestion(q)}
           onPreviewPlan={(q) => void handlePreviewPlan(q)}
         />

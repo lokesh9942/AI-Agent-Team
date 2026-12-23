@@ -1048,8 +1048,23 @@ class MultiAgentOrchestrator:
                     )
                 except Exception as exc:
                     if recover_on_error:
-                        recovery_actions.append(
+                        recovery_note = (
                             f"Revision {next_revision} failed; preserved previous valid study notes."
+                        )
+                        recovery_actions.append(recovery_note)
+                        tracker.emit("writer", StageStatus.COMPLETED, recovery_note)
+                        _notify_stage_observer(
+                            stage_observer,
+                            {
+                                "type": "stage",
+                                "stage": "writer",
+                                "agent_name": "Writer Agent",
+                                "status": "completed",
+                                "selected": True,
+                                "attempts": writer_attempts,
+                                "detail": recovery_note,
+                                "percent_complete": tracker._percent(),
+                            },
                         )
                         break
                     err_msg = str(exc) or "Writer Agent failed during revision."

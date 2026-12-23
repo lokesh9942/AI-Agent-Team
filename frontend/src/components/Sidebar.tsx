@@ -31,11 +31,16 @@ interface SidebarProps {
   isLoadingSidebar: boolean;
   sidebarError: string | null;
   onSelectConversation: (conversationId: string) => void;
-  onDeleteConversation: (conversationId: string) => void;
+  onDeleteConversation: (conversationId: string) => Promise<void>;
   onSelectHistoryItem: (researchId: string) => void;
-  onDeleteHistoryItem: (researchId: string) => void;
+  onDeleteHistoryItem: (researchId: string) => Promise<void>;
   onCreateConversation: (title: string) => Promise<void>;
   onRefreshSidebar: () => void;
+  hasMoreConversations?: boolean;
+  hasMoreHistory?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMoreConversations?: () => void;
+  onLoadMoreHistory?: () => void;
 }
 
 type SidebarTab = "conversations" | "reports";
@@ -68,12 +73,46 @@ export function Sidebar({
   onDeleteHistoryItem,
   onCreateConversation,
   onRefreshSidebar,
+  hasMoreConversations = false,
+  hasMoreHistory = false,
+  isLoadingMore = false,
+  onLoadMoreConversations,
+  onLoadMoreHistory,
 }: SidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>("conversations");
   const [isCreatingConv, setIsCreatingConv] = useState(false);
   const [newConvTitle, setNewConvTitle] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [isSubmittingConv, setIsSubmittingConv] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+
+  const handleDeleteConvClick = async (conversationId: string) => {
+    if (deletingIds[conversationId]) return;
+    setDeletingIds((prev) => ({ ...prev, [conversationId]: true }));
+    try {
+      await onDeleteConversation(conversationId);
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[conversationId];
+        return next;
+      });
+    }
+  };
+
+  const handleDeleteHistoryClick = async (researchId: string) => {
+    if (deletingIds[researchId]) return;
+    setDeletingIds((prev) => ({ ...prev, [researchId]: true }));
+    try {
+      await onDeleteHistoryItem(researchId);
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[researchId];
+        return next;
+      });
+    }
+  };
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -382,20 +421,38 @@ export function Sidebar({
 
                           <button
                             type="button"
+                            disabled={Boolean(deletingIds[conv.id])}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onDeleteConversation(conv.id);
+                              void handleDeleteConvClick(conv.id);
                             }}
                             title="Delete conversation"
                             aria-label={`Delete conversation ${conv.title}`}
-                            className="rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100"
+                            className="rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-50"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            {deletingIds[conv.id] ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-300" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
                           </button>
                         </div>
                       </li>
                     );
                   })}
+                  {hasMoreConversations && onLoadMoreConversations && (
+                    <li className="pt-1">
+                      <button
+                        type="button"
+                        onClick={onLoadMoreConversations}
+                        disabled={isLoadingMore}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-60"
+                      >
+                        {isLoadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                        <span>{isLoadingMore ? "Loading..." : "Load older chats"}</span>
+                      </button>
+                    </li>
+                  )}
                 </ul>
               )
             ) : historyItems.length === 0 ? (
@@ -443,20 +500,38 @@ export function Sidebar({
 
                         <button
                           type="button"
+                          disabled={Boolean(deletingIds[item.id])}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDeleteHistoryItem(item.id);
+                            void handleDeleteHistoryClick(item.id);
                           }}
                           title="Delete saved report"
                           aria-label={`Delete report ${item.title}`}
-                          className="rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100"
+                          className="rounded-lg p-1 text-slate-500 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {deletingIds[item.id] ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-300" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
                         </button>
                       </div>
                     </li>
                   );
                 })}
+                {hasMoreHistory && onLoadMoreHistory && (
+                  <li className="pt-1">
+                    <button
+                      type="button"
+                      onClick={onLoadMoreHistory}
+                      disabled={isLoadingMore}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-60"
+                    >
+                      {isLoadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>{isLoadingMore ? "Loading..." : "Load older reports"}</span>
+                    </button>
+                  </li>
+                )}
               </ul>
             )}
           </div>

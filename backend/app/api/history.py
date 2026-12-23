@@ -3,43 +3,103 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, Field
 
-from app.agents.models import ResearchReport, ResearchSection, ResearchSource
+from app.agents.models import (
+    MAX_QUESTION_LENGTH,
+    ResearchReport,
+    ResearchSection,
+    ResearchSource,
+)
 from app.api.dependencies import get_history_repository, map_db_exception
 from app.api.research import ResearchSectionResponse, ResearchSourceResponse
 from app.db import (
+    MAX_RESEARCH_TITLE_LENGTH,
     HistoryRepository,
     ResearchHistoryORM,
     ensure_utc,
     orm_to_research_report,
 )
 
+MAX_SUMMARY_LENGTH = 4000
+MAX_SECTION_HEADING_LENGTH = 300
+MAX_KEY_POINT_LENGTH = 1500
+MAX_SECTIONS_COUNT = 20
+MAX_KEY_POINTS_PER_SECTION = 20
+MAX_SOURCES_COUNT = 20
+MAX_SOURCE_URL_LENGTH = 2048
+MAX_SOURCE_DESCRIPTION_LENGTH = 2000
+MAX_VERIFICATION_NOTE_LENGTH = 1000
+
 router = APIRouter(tags=["History"])
 
 
-class SaveResearchHistoryRequest(BaseModel):
-    """Payload accepted by POST /history, matching ResearchReport fields."""
+class SaveResearchSectionRequest(BaseModel):
+    """Bounded section input accepted by POST /history."""
 
-    question: str = Field(..., description="Original user research question.")
-    title: str = Field(..., description="Generated report title.")
-    request_summary: str = Field(..., description="Summary of the user's request.")
-    sections: list[ResearchSectionResponse] = Field(
+    heading: str = Field(..., max_length=MAX_SECTION_HEADING_LENGTH)
+    key_points: list[Annotated[str, Field(max_length=MAX_KEY_POINT_LENGTH)]] = Field(
         ...,
         min_length=1,
+        max_length=MAX_KEY_POINTS_PER_SECTION,
+    )
+
+
+class SaveResearchSourceRequest(BaseModel):
+    """Bounded source reference input accepted by POST /history."""
+
+    title: str = Field(..., max_length=MAX_RESEARCH_TITLE_LENGTH)
+    url: str = Field(..., max_length=MAX_SOURCE_URL_LENGTH)
+    description: str = Field(default="", max_length=MAX_SOURCE_DESCRIPTION_LENGTH)
+    provider: str = Field(default="tavily", max_length=100)
+
+
+class SaveResearchHistoryRequest(BaseModel):
+    """Payload accepted by POST /history, matching ResearchReport fields with bounds."""
+
+    question: str = Field(
+        ...,
+        max_length=MAX_QUESTION_LENGTH,
+        description="Original user research question.",
+    )
+    title: str = Field(
+        ...,
+        max_length=MAX_RESEARCH_TITLE_LENGTH,
+        description="Generated report title.",
+    )
+    request_summary: str = Field(
+        ...,
+        max_length=MAX_SUMMARY_LENGTH,
+        description="Summary of the user's request.",
+    )
+    sections: list[SaveResearchSectionRequest] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_SECTIONS_COUNT,
         description="Structured sections containing headings and key points.",
     )
-    conclusion: str = Field(..., description="Final concluding synthesis.")
-    mode: str = Field(default="gemini", description="Generation mode identifier.")
-    model: str = Field(default="gemini-4-hydrogen", description="Model identifier.")
-    sources: list[ResearchSourceResponse] = Field(
+    conclusion: str = Field(
+        ...,
+        max_length=MAX_SUMMARY_LENGTH,
+        description="Final concluding synthesis.",
+    )
+    mode: str = Field(default="gemini", max_length=100, description="Generation mode identifier.")
+    model: str = Field(
+        default="gemini-4-hydrogen",
+        max_length=150,
+        description="Model identifier.",
+    )
+    sources: list[SaveResearchSourceRequest] = Field(
         default_factory=list,
+        max_length=MAX_SOURCES_COUNT,
         description="Optional list of retrieved web search source references.",
     )
     knowledge_basis: str = Field(
         default="gemini_general_knowledge",
+        max_length=100,
         description="Indicates whether retrieved web sources or general AI knowledge were used.",
     )
     web_search_used: bool = Field(
@@ -52,6 +112,7 @@ class SaveResearchHistoryRequest(BaseModel):
     )
     source_verification_note: str = Field(
         default="",
+        max_length=MAX_VERIFICATION_NOTE_LENGTH,
         description="Human-readable disclosure on source verification limits.",
     )
 

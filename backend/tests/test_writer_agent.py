@@ -17,6 +17,7 @@ from app.agents import (  # noqa: E402
     ResearchAgent,
     ResearchReport,
     ResearchSection,
+    ResearchSource,
     StudyNotes,
     StudySection,
     TeamManagerAgent,
@@ -258,6 +259,58 @@ class TestWriterAgent(unittest.TestCase):
         broken_writer = WriterAgent(provider=_BrokenStudyNotesProvider())
         with self.assertRaises(WritingGenerationError):
             broken_writer.write_notes(self.report)
+
+    def test_validate_report_preserves_web_search_and_source_metadata(self) -> None:
+        captured_reports: list[ResearchReport] = []
+
+        class _CapturingWriterProvider:
+            def generate_study_notes(
+                self,
+                report: ResearchReport,
+                style: WritingStyle = WritingStyle.DETAILED,
+                instructions: str = "",
+            ) -> StudyNotes:
+                captured_reports.append(report)
+                return _MockCustomWriterProvider().generate_study_notes(
+                    report,
+                    style=style,
+                    instructions=instructions,
+                )
+
+        source = ResearchSource(
+            title="OpenStax Biology",
+            url="https://openstax.org/books/biology-2e/pages/8-1-overview-of-photosynthesis",
+            description="Photosynthesis stages overview.",
+            provider="tavily",
+        )
+        sourced_report = ResearchReport(
+            question="  How does   photosynthesis work?  ",
+            title="  How Photosynthesis Works  ",
+            request_summary="  Explains light reactions and the Calvin cycle. ",
+            sections=self.report.sections,
+            conclusion="  Stores sunlight energy as glucose. ",
+            mode="gemini",
+            model="gemini-4-hydrogen",
+            sources=[source],
+            knowledge_basis="web_search_and_gemini",
+            web_search_used=True,
+            sources_opened_verified=False,
+            source_verification_note="Snippets retrieved; pages not opened.",
+        )
+
+        validated = self.writer.validate_report(sourced_report)
+        self.assertEqual(validated.sources, [source])
+        self.assertEqual(validated.knowledge_basis, "web_search_and_gemini")
+        self.assertTrue(validated.web_search_used)
+        self.assertFalse(validated.sources_opened_verified)
+        self.assertEqual(validated.source_verification_note, "Snippets retrieved; pages not opened.")
+
+        capturing_writer = WriterAgent(provider=_CapturingWriterProvider())
+        capturing_writer.write_notes(sourced_report)
+        self.assertEqual(len(captured_reports), 1)
+        self.assertEqual(captured_reports[0].sources, [source])
+        self.assertEqual(captured_reports[0].knowledge_basis, "web_search_and_gemini")
+        self.assertTrue(captured_reports[0].web_search_used)
 
 
 if __name__ == "__main__":

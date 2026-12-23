@@ -295,6 +295,7 @@ export interface ConversationMessage {
   role: MessageRole;
   content: string;
   research_id: string | null;
+  workflow?: WorkflowResponse | null;
   created_at: string;
 }
 

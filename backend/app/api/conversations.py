@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_history_repository, map_db_exception
+from app.api.workflow import WorkflowResponse
 from app.db import (
     ConversationMessageORM,
     HistoryRepository,
@@ -46,6 +47,10 @@ class AddMessageRequest(BaseModel):
         description="Optional linked research_history UUID.",
         examples=[None],
     )
+    workflow: WorkflowResponse | None = Field(
+        default=None,
+        description="Optional multi-agent workflow snapshot (study notes, review scorecard, stages).",
+    )
 
 
 class MessageResponse(BaseModel):
@@ -57,6 +62,7 @@ class MessageResponse(BaseModel):
     role: MessageRole
     content: str
     research_id: str | None = None
+    workflow: WorkflowResponse | None = None
     created_at: datetime
 
 
@@ -107,6 +113,15 @@ class DeleteConversationResponse(BaseModel):
 
 
 def _build_message_response(msg: ConversationMessageORM) -> MessageResponse:
+    workflow_obj: WorkflowResponse | None = None
+    if msg.workflow_snapshot is not None:
+        workflow_obj = WorkflowResponse.model_validate(msg.workflow_snapshot.workflow_json).model_copy(
+            update={
+                "research_id": msg.research_id,
+                "saved_to_history": bool(msg.research_id),
+                "conversation_id": msg.conversation_id,
+            }
+        )
     return MessageResponse(
         id=msg.id,
         conversation_id=msg.conversation_id,
@@ -114,6 +129,7 @@ def _build_message_response(msg: ConversationMessageORM) -> MessageResponse:
         role=MessageRole(msg.role),
         content=msg.content,
         research_id=msg.research_id,
+        workflow=workflow_obj,
         created_at=ensure_utc(msg.created_at),
     )
 
@@ -232,12 +248,20 @@ def add_conversation_message(
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> MessageResponse:
     """Append a user, assistant, or system message to an existing conversation."""
+    workflow_payload: dict[str, object] | None = None
+    if payload.workflow is not None:
+        stored_wf = payload.workflow
+        if payload.research_id is not None and stored_wf.research_report is not None:
+            stored_wf = stored_wf.model_copy(update={"research_report": None})
+        workflow_payload = stored_wf.model_dump(mode="json")
+
     try:
         msg = repo.add_message(
             conversation_id,
             payload.role,
             payload.content,
             research_id=payload.research_id,
+            workflow_payload=workflow_payload,
         )
     except Exception as exc:
         map_db_exception(exc)

@@ -35,6 +35,8 @@ interface ChatThreadProps {
   sessionTurns: ThreadTurn[];
   selectedHistoryReport: ResearchHistoryItem | null;
   linkedReportsById: Record<string, ResearchHistoryItem>;
+  workflowsByMessageId: Record<string, WorkflowResponse>;
+  workflowsByResearchId: Record<string, WorkflowResponse>;
   progressTracker: ProgressTrackerState;
   planPreview: PlanResponse | null;
   isLoadingThread: boolean;
@@ -57,6 +59,8 @@ export function ChatThread({
   sessionTurns,
   selectedHistoryReport,
   linkedReportsById,
+  workflowsByMessageId,
+  workflowsByResearchId,
   progressTracker,
   planPreview,
   isLoadingThread,
@@ -222,7 +226,15 @@ export function ChatThread({
           )}
 
           {activeMessages.map((msg) => {
-            const linkedReport = msg.research_id ? linkedReportsById[msg.research_id] : undefined;
+            const linkedWorkflow =
+              msg.workflow ??
+              workflowsByMessageId[msg.id] ??
+              (msg.research_id ? workflowsByResearchId[msg.research_id] : undefined) ??
+              null;
+            const linkedReport =
+              (msg.research_id ? linkedReportsById[msg.research_id] : undefined) ??
+              linkedWorkflow?.research_report ??
+              undefined;
             if (msg.role === "user") {
               return (
                 <div key={msg.id} className="flex justify-end">
@@ -235,7 +247,13 @@ export function ChatThread({
             }
 
             if (linkedReport) {
-              return <ResearchReportCard key={msg.id} report={linkedReport} />;
+              return (
+                <ResearchReportCard
+                  key={msg.id}
+                  report={linkedReport}
+                  workflow={linkedWorkflow}
+                />
+              );
             }
 
             return (

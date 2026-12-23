@@ -468,6 +468,109 @@ class TestDatabaseAndHistoryAPI(unittest.TestCase):
             list_resp = client.get("/history")
             self.assertEqual(list_resp.status_code, 500)
 
+    def test_post_history_rejects_oversized_fields_and_excess_lists(self) -> None:
+        with TestClient(app) as client:
+            too_long_question = _make_sample_report_payload(question="q" * 2001)
+            self.assertEqual(client.post("/history", json=too_long_question).status_code, 422)
+
+            too_long_title = _make_sample_report_payload(title="t" * 501)
+            self.assertEqual(client.post("/history", json=too_long_title).status_code, 422)
+
+            too_long_summary = _make_sample_report_payload()
+            too_long_summary["request_summary"] = "s" * 4001
+            self.assertEqual(client.post("/history", json=too_long_summary).status_code, 422)
+
+            too_many_sections = _make_sample_report_payload()
+            too_many_sections["sections"] = [
+                {"heading": f"Section {i}", "key_points": ["Valid point"]}
+                for i in range(21)
+            ]
+            self.assertEqual(client.post("/history", json=too_many_sections).status_code, 422)
+
+            too_many_points = _make_sample_report_payload()
+            too_many_points["sections"] = [
+                {"heading": "Dense Section", "key_points": [f"Point {i}" for i in range(21)]}
+            ]
+            self.assertEqual(client.post("/history", json=too_many_points).status_code, 422)
+
+            too_many_sources = _make_sample_report_payload()
+            too_many_sources["sources"] = [
+                {
+                    "title": f"Source {i}",
+                    "url": f"https://example.org/doc/{i}",
+                    "description": "Snippet",
+                    "provider": "tavily",
+                }
+                for i in range(21)
+            ]
+            self.assertEqual(client.post("/history", json=too_many_sources).status_code, 422)
+
+    def test_persists_workflow_snapshots_across_conversation_reload_and_cascade_delete(self) -> None:
+        mock_agent = ResearchAgent(
+            provider=_MockResearchProvider(),
+            search_provider=_FakeSearchProvider(),
+        )
+        orchestrator = MultiAgentOrchestrator(research_agent=mock_agent)
+        app.dependency_overrides[get_orchestrator] = lambda: orchestrator
+
+        with TestClient(app) as client:
+            conv = client.post("/conversations", json={"title": "Persistent Workflow Study"}).json()
+            conv_id = conv["id"]
+
+            # 1. Existing conversation via POST /workflow persists StudyNotes + ReviewReport snapshot.
+            wf_resp = client.post(
+                "/workflow",
+                json={
+                    "question": "Explain Python generators thoroughly",
+                    "workflow_type": WorkflowType.FULL_MULTI_AGENT.value,
+                    "conversation_id": conv_id,
+                    "save_to_history": True,
+                },
+            )
+            self.assertEqual(wf_resp.status_code, 200)
+            wf_data = wf_resp.json()
+
+            reloaded = client.get(f"/conversations/{conv_id}")
+            self.assertEqual(reloaded.status_code, 200)
+            reloaded_msgs = reloaded.json()["messages"]
+            self.assertEqual(len(reloaded_msgs), 2)
+            persisted_wf = reloaded_msgs[1]["workflow"]
+            self.assertIsNotNone(persisted_wf)
+            self.assertIsNotNone(persisted_wf["study_notes"])
+            self.assertEqual(persisted_wf["study_notes"]["title"], "Python Generators Guide")
+            self.assertIsNotNone(persisted_wf["review_report"])
+            self.assertEqual(
+                persisted_wf["review_report"]["quality_score"],
+                wf_data["review_report"]["quality_score"],
+            )
+            self.assertEqual(len(persisted_wf["stages"]), 4)
+
+            # 2. Direct message creation with workflow snapshot (auto-created Turn 1 path).
+            conv2 = client.post("/conversations", json={"title": "Auto Created Session"}).json()
+            conv2_id = conv2["id"]
+            client.post(
+                f"/conversations/{conv2_id}/messages",
+                json={"role": "user", "content": "Explain Python generators thoroughly"},
+            )
+            msg_with_wf = client.post(
+                f"/conversations/{conv2_id}/messages",
+                json={
+                    "role": "assistant",
+                    "content": wf_data["final_output"]["markdown"],
+                    "research_id": wf_data["research_id"],
+                    "workflow": wf_data,
+                },
+            )
+            self.assertEqual(msg_with_wf.status_code, 201)
+            self.assertIsNotNone(msg_with_wf.json()["workflow"]["study_notes"])
+
+            listed = client.get(f"/conversations/{conv2_id}/messages").json()["messages"]
+            self.assertEqual(listed[1]["workflow"]["review_report"]["quality_score"], wf_data["review_report"]["quality_score"])
+
+            # 3. Deleting conversation cascades cleanly and leaves zero broken references.
+            self.assertEqual(client.delete(f"/conversations/{conv_id}").status_code, 200)
+            self.assertEqual(client.delete(f"/conversations/{conv2_id}").status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

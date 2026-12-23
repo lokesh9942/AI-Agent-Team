@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.agents.models import ResearchReport, ResearchSection, ResearchSource
 from app.db.database import (
@@ -25,6 +25,7 @@ from app.db.models import (
     ConversationORM,
     MessageRole,
     ResearchHistoryORM,
+    WorkflowSnapshotORM,
 )
 from app.services.web_search import is_valid_http_url
 
@@ -488,9 +489,10 @@ class HistoryRepository:
         content: str,
         *,
         research_id: str | None = None,
+        workflow_payload: dict[str, Any] | None = None,
         commit: bool = True,
     ) -> ConversationMessageORM:
-        """Append a validated message to a conversation and update updated_at."""
+        """Append a validated message (and optional workflow snapshot) and update updated_at."""
         normalized_conv_id = validate_uuid_str(conversation_id, field_name="conversation_id")
         try:
             resolved_role = role if isinstance(role, MessageRole) else MessageRole(str(role).strip().lower())
@@ -507,6 +509,8 @@ class HistoryRepository:
         normalized_research_id: str | None = None
         if research_id is not None:
             normalized_research_id = validate_uuid_str(research_id, field_name="research_id")
+        if workflow_payload is not None and not isinstance(workflow_payload, dict):
+            raise DatabaseValidationError("workflow snapshot must be a JSON object.")
 
         try:
             conversation = self.session.get(ConversationORM, normalized_conv_id)
@@ -519,8 +523,9 @@ class HistoryRepository:
                 )
             ).scalar_one()
             now = _monotonic_utc_now()
+            message_id = str(uuid.uuid4())
             message = ConversationMessageORM(
-                id=str(uuid.uuid4()),
+                id=message_id,
                 conversation_id=normalized_conv_id,
                 sequence=int(max_seq) + 1,
                 role=resolved_role.value,
@@ -528,6 +533,14 @@ class HistoryRepository:
                 research_id=normalized_research_id,
                 created_at=now,
             )
+            if workflow_payload is not None:
+                message.workflow_snapshot = WorkflowSnapshotORM(
+                    id=str(uuid.uuid4()),
+                    message_id=message_id,
+                    research_id=normalized_research_id,
+                    workflow_json=workflow_payload,
+                    created_at=now,
+                )
             conversation.updated_at = now
             self.session.add(message)
             if commit:
@@ -552,6 +565,7 @@ class HistoryRepository:
             return list(
                 self.session.execute(
                     select(ConversationMessageORM)
+                    .options(selectinload(ConversationMessageORM.workflow_snapshot))
                     .where(ConversationMessageORM.conversation_id == normalized_conv_id)
                     .order_by(
                         ConversationMessageORM.sequence.asc(),
@@ -593,8 +607,9 @@ class HistoryRepository:
         conversation_id: str | None,
         user_question: str,
         assistant_content: str | None,
+        workflow_payload: dict[str, Any] | None = None,
     ) -> tuple[str | None, bool, str | None]:
-        """Atomically persist a generated research report and/or conversation messages."""
+        """Atomically persist a generated research report, workflow snapshot, and/or messages."""
         saved_record_id: str | None = None
         report_created = False
         normalized_conv_id: str | None = None
@@ -621,6 +636,7 @@ class HistoryRepository:
                         MessageRole.ASSISTANT,
                         assistant_content,
                         research_id=saved_record_id,
+                        workflow_payload=workflow_payload,
                         commit=False,
                     )
 

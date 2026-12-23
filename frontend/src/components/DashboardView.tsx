@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Bot,
   FileText,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
   Server,
   Sparkles,
+  X,
 } from "lucide-react";
 import type {
   ConversationSummary,
@@ -31,6 +33,8 @@ interface DashboardViewProps {
   isLoadingData: boolean;
   selectedMode: ExecutionMode;
   selectedWorkflowType: WorkflowTypeOption | null;
+  errorMessage?: string | null;
+  onDismissError?: () => void;
   onRefreshDashboard: () => void;
   onSelectMode: (mode: ExecutionMode, workflowType: WorkflowTypeOption | null) => void;
   onSelectConversation: (conversationId: string) => void;
@@ -62,6 +66,8 @@ export function DashboardView({
   isLoadingData,
   selectedMode,
   selectedWorkflowType,
+  errorMessage,
+  onDismissError,
   onRefreshDashboard,
   onSelectMode,
   onSelectConversation,
@@ -81,6 +87,31 @@ export function DashboardView({
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-4 py-5 sm:px-6 sm:py-6">
+      {errorMessage && (
+        <div
+          role="alert"
+          className="animate-fade-slide-up flex items-start justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-sm text-rose-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div>
+              <p className="font-medium text-rose-200">Action Error</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-rose-200/90">{errorMessage}</p>
+            </div>
+          </div>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="Dismiss dashboard error"
+              className="rounded-lg p-1 text-rose-300 hover:bg-rose-900/50 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Project Overview & Status Banner */}
       <section className="rounded-3xl border border-slate-800/90 bg-gradient-to-br from-slate-900/95 via-slate-900/85 to-slate-950 p-5 shadow-xl shadow-slate-950/60 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">

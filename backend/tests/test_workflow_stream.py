@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -27,7 +28,7 @@ from app.agents import (  # noqa: E402
 from app.api.dependencies import get_history_repository  # noqa: E402
 from app.api.workflow import get_orchestrator  # noqa: E402
 from app.core.config import Settings  # noqa: E402
-from app.db import DatabaseError, reset_database_cache  # noqa: E402
+from app.db import DatabaseError, get_db_session, get_session_factory, reset_database_cache  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -327,6 +328,168 @@ class TestWorkflowStreamingAPI(unittest.TestCase):
             self.assertFalse(any(evt.get("type") == "result" for evt in events))
             err_evt = next(evt for evt in events if evt.get("type") == "error")
             self.assertEqual(err_evt["status_code"], 500)
+
+    def test_stream_worker_uses_independent_thread_owned_session_and_handles_disconnect(self) -> None:
+        session_events: list[tuple[str, int, bool]] = []
+
+        def tracked_db_session():  # type: ignore[no-untyped-def]
+            session = get_session_factory()()
+            opened_tid = threading.get_ident()
+            session_events.append(("open", opened_tid, True))
+            try:
+                yield session
+            finally:
+                session.close()
+                session_events.append(("close", opened_tid, False))
+
+        app.dependency_overrides[get_db_session] = tracked_db_session
+        app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+            research_agent=ResearchAgent(provider=_MockResearchProvider())
+        )
+
+        with TestClient(app) as client:
+            conv = client.post("/conversations", json={"title": "Thread Isolation Session"}).json()
+            conv_id = conv["id"]
+            session_events.clear()
+
+            stream_resp = client.post(
+                "/workflow/stream",
+                json={
+                    "question": "Find facts about SQLite transactions",
+                    "workflow_type": "research_only",
+                    "conversation_id": conv_id,
+                    "save_to_history": True,
+                },
+            )
+            self.assertEqual(stream_resp.status_code, 200)
+            events = _parse_sse_events(stream_resp.text)
+            result_payload = next(evt["payload"] for evt in events if evt.get("type") == "result")
+            assert isinstance(result_payload, dict)
+            self.assertTrue(result_payload["saved_to_history"])
+
+            # Precheck opens & closes on the request thread; worker opens & closes on a different thread.
+            opens = [evt for evt in session_events if evt[0] == "open"]
+            closes = [evt for evt in session_events if evt[0] == "close"]
+            self.assertEqual(len(opens), 2)
+            self.assertEqual(len(closes), 2)
+            self.assertNotEqual(opens[0][1], opens[1][1])
+            self.assertEqual(session_events[0][0], "open")
+            self.assertEqual(session_events[1][0], "close")
+            self.assertEqual(session_events[2][0], "open")
+            self.assertEqual(session_events[3][0], "close")
+
+            # Disconnect mid-stream: worker must complete cleanly without using a closed session.
+            started = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+
+            class _SlowResearchProvider:
+                def generate_research(self, question: str, context: str = "") -> ResearchReport:
+                    started.set()
+                    release.wait(timeout=3.0)
+                    try:
+                        return _MockResearchProvider().generate_research(question, context=context)
+                    finally:
+                        finished.set()
+
+            app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+                research_agent=ResearchAgent(provider=_SlowResearchProvider())
+            )
+            session_events.clear()
+
+            with client.stream(
+                "POST",
+                "/workflow/stream",
+                json={
+                    "question": "Find facts about client disconnect safety",
+                    "workflow_type": "research_only",
+                    "conversation_id": conv_id,
+                    "save_to_history": True,
+                },
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                first_line = next(line for line in response.iter_lines() if line.startswith("data:"))
+                first_evt = json.loads(first_line[5:].strip())
+                self.assertEqual(first_evt["stage"], "team_manager")
+                self.assertTrue(started.wait(timeout=2.0))
+
+            release.set()
+            self.assertTrue(finished.wait(timeout=2.0))
+            # Give the background worker a moment to finish unwinding cleanly before assertions.
+            threading.Event().wait(0.05)
+            # Precheck session opened & closed cleanly; worker skipped DB writes after disconnect.
+            self.assertEqual([e[0] for e in session_events], ["open", "close"])
+            msgs = client.get(f"/conversations/{conv_id}/messages").json()["messages"]
+            self.assertEqual(len(msgs), 2)
+
+    def test_stream_emits_writer_completed_event_when_revision_recovery_preserves_notes(self) -> None:
+        class _FailRevisionWriterProvider:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_study_notes(
+                self,
+                report: ResearchReport,
+                style: WritingStyle = WritingStyle.DETAILED,
+                instructions: str = "",
+            ) -> StudyNotes:
+                del instructions
+                self.calls += 1
+                if self.calls == 1:
+                    return StudyNotes(
+                        question=report.question,
+                        title="Initial Valid Draft",
+                        style=style,
+                        overview="Concise overview.",
+                        sections=[
+                            StudySection(
+                                heading="Misc",
+                                summary="Brief summary.",
+                                key_points=["Short point"],
+                                detailed_explanation="",
+                            )
+                        ],
+                        takeaways=[],
+                        conclusion="Done.",
+                        markdown="# Initial Valid Draft\n\n- Short point",
+                        mode="mock_weak",
+                    )
+                raise RuntimeError("Simulated revision failure")
+
+        app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+            research_agent=ResearchAgent(provider=_MockResearchProvider()),
+            writer_agent=WriterAgent(provider=_FailRevisionWriterProvider()),
+        )
+
+        with TestClient(app) as client:
+            resp = client.post(
+                "/workflow/stream",
+                json={
+                    "question": "Explain SQLite transactions thoroughly",
+                    "auto_revise": True,
+                    "max_revisions": 1,
+                    "recover_on_error": True,
+                    "save_to_history": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = _parse_sse_events(resp.text)
+            writer_events = [
+                evt
+                for evt in events
+                if evt.get("type") == "stage" and evt.get("stage") == "writer"
+            ]
+            self.assertEqual(
+                [(evt["status"], evt["attempts"]) for evt in writer_events],
+                [("running", 1), ("completed", 1), ("running", 2), ("completed", 2)],
+            )
+            self.assertIn("preserved previous valid study notes", str(writer_events[-1]["detail"]))
+
+            payload = next(evt["payload"] for evt in events if evt.get("type") == "result")
+            assert isinstance(payload, dict)
+            self.assertEqual(payload["execution_status"], "completed_with_recovery")
+            self.assertTrue(payload["recovery_actions"])
+            self.assertEqual(payload["study_notes"]["title"], "Initial Valid Draft")
 
 
 if __name__ == "__main__":

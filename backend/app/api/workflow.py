@@ -4,11 +4,13 @@ import asyncio
 import inspect
 import json
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.types import Receive, Scope, Send
 
 from app.agents import (
     DEFAULT_MAX_REVISIONS,
@@ -23,7 +25,7 @@ from app.agents import (
     WorkflowType,
     WritingStyle,
 )
-from app.agents.models import validate_question_text
+from app.agents.models import WorkflowResult, validate_question_text
 from app.api.dependencies import (
     get_history_repository,
     map_db_exception,
@@ -31,7 +33,7 @@ from app.api.dependencies import (
 )
 from app.api.plan import PlanResponse, WorkflowStepResponse
 from app.api.research import ResearchResponse, build_research_response
-from app.db import HistoryRepository
+from app.db import HistoryRepository, get_db_session, get_session_factory
 
 router = APIRouter(tags=["Workflow"])
 
@@ -220,21 +222,53 @@ class WorkflowResponse(BaseModel):
     conversation_id: str | None = None
 
 
-def _validate_and_execute_workflow(
+@contextmanager
+def _open_stream_repository(request: Request) -> Iterator[HistoryRepository | object]:
+    """Create and close a thread-local HistoryRepository while honoring DI overrides."""
+    repo_override = request.app.dependency_overrides.get(get_history_repository)
+    if repo_override is not None:
+        provided = repo_override()
+        if inspect.isgenerator(provided):
+            try:
+                yield next(provided)
+            finally:
+                provided.close()
+            return
+        yield provided
+        return
+
+    db_override = request.app.dependency_overrides.get(get_db_session)
+    if db_override is not None:
+        session_or_gen = db_override()
+        if inspect.isgenerator(session_or_gen):
+            try:
+                session = next(session_or_gen)
+                yield HistoryRepository(session)
+            finally:
+                session_or_gen.close()
+            return
+        try:
+            yield HistoryRepository(session_or_gen)
+        finally:
+            close_fn = getattr(session_or_gen, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return
+
+    session = get_session_factory()()
+    try:
+        yield HistoryRepository(session)
+    finally:
+        session.close()
+
+
+def _run_orchestrator_step(
     payload: WorkflowRequest,
     orchestrator: MultiAgentOrchestrator,
-    repo: HistoryRepository | None,
     *,
     stage_observer: StageObserver | None = None,
-) -> WorkflowResponse:
-    """Execute the multi-agent workflow, persist interactions, and format WorkflowResponse."""
-    active_repo = resolve_optional_repository(repo)
-    if active_repo is not None and payload.conversation_id is not None:
-        try:
-            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
-        except Exception as exc:
-            map_db_exception(exc)
-
+) -> tuple[WorkflowResult, PlanResponse | None]:
+    """Execute the multi-agent orchestrator and normalize team_plan output."""
     run_params = inspect.signature(orchestrator.run_workflow).parameters
     run_kwargs: dict[str, object] = {
         "workflow_type": payload.workflow_type,
@@ -283,33 +317,81 @@ def _validate_and_execute_workflow(
         if result.team_plan is not None
         else None
     )
+    return result, plan_resp
 
-    saved_id: str | None = None
-    saved_conv_id: str | None = None
-    if active_repo is not None and (
+
+def _persist_workflow_result(
+    payload: WorkflowRequest,
+    result: WorkflowResult,
+    active_repo: HistoryRepository | object | None,
+    *,
+    plan_resp: PlanResponse | None = None,
+) -> tuple[str | None, str | None]:
+    """Persist workflow research output, workflow snapshot, and/or messages when requested."""
+    if active_repo is None or not (
         (payload.save_to_history and result.research_report is not None)
         or payload.conversation_id is not None
     ):
-        assistant_msg: str | None = None
-        if payload.conversation_id is not None:
-            if result.final_output is not None:
-                assistant_msg = result.final_output.markdown
-            elif result.error:
-                assistant_msg = f"Workflow ended with status '{result.execution_status}': {result.error}"
-            else:
-                assistant_msg = f"Workflow finished with status '{result.execution_status}'."
+        return None, None
 
-        try:
-            saved_id, _created, saved_conv_id = active_repo.persist_interaction(  # type: ignore[union-attr]
-                report=result.research_report,
-                save_report=payload.save_to_history,
-                conversation_id=payload.conversation_id,
-                user_question=result.question,
-                assistant_content=assistant_msg,
+    assistant_msg: str | None = None
+    workflow_payload: dict[str, object] | None = None
+    if payload.conversation_id is not None:
+        if result.final_output is not None:
+            assistant_msg = result.final_output.markdown
+        elif result.error:
+            assistant_msg = f"Workflow ended with status '{result.execution_status}': {result.error}"
+        else:
+            assistant_msg = f"Workflow finished with status '{result.execution_status}'."
+
+        if (
+            result.study_notes is not None
+            or result.review_report is not None
+            or result.final_output is not None
+            or result.stages
+        ):
+            snapshot = _build_workflow_response(
+                result,
+                plan_resp=plan_resp,
+                saved_id=None,
+                saved_conv_id=payload.conversation_id,
             )
-        except Exception as exc:
-            map_db_exception(exc)
+            if payload.save_to_history and snapshot.research_report is not None:
+                snapshot = snapshot.model_copy(update={"research_report": None})
+            workflow_payload = snapshot.model_dump(mode="json")
 
+    try:
+        persist_kwargs: dict[str, object] = {
+            "report": result.research_report,
+            "save_report": payload.save_to_history,
+            "conversation_id": payload.conversation_id,
+            "user_question": result.question,
+            "assistant_content": assistant_msg,
+        }
+        persist_params = inspect.signature(active_repo.persist_interaction).parameters  # type: ignore[union-attr]
+        if workflow_payload is not None and (
+            "workflow_payload" in persist_params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in persist_params.values())
+        ):
+            persist_kwargs["workflow_payload"] = workflow_payload
+
+        saved_id, _created, saved_conv_id = active_repo.persist_interaction(  # type: ignore[union-attr]
+            **persist_kwargs
+        )
+    except Exception as exc:
+        map_db_exception(exc)
+
+    return saved_id, saved_conv_id
+
+
+def _build_workflow_response(
+    result: WorkflowResult,
+    *,
+    plan_resp: PlanResponse | None,
+    saved_id: str | None,
+    saved_conv_id: str | None,
+) -> WorkflowResponse:
+    """Serialize a completed WorkflowResult and optional persistence metadata into WorkflowResponse."""
     research_resp = (
         build_research_response(
             result.research_report,
@@ -443,6 +525,61 @@ def _validate_and_execute_workflow(
     )
 
 
+def _validate_and_execute_workflow(
+    payload: WorkflowRequest,
+    orchestrator: MultiAgentOrchestrator,
+    repo: HistoryRepository | None,
+    *,
+    stage_observer: StageObserver | None = None,
+) -> WorkflowResponse:
+    """Execute the multi-agent workflow, persist interactions, and format WorkflowResponse."""
+    active_repo = resolve_optional_repository(repo)
+    if active_repo is not None and payload.conversation_id is not None:
+        try:
+            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+        except Exception as exc:
+            map_db_exception(exc)
+
+    result, plan_resp = _run_orchestrator_step(
+        payload,
+        orchestrator,
+        stage_observer=stage_observer,
+    )
+    saved_id, saved_conv_id = _persist_workflow_result(
+        payload,
+        result,
+        active_repo,
+        plan_resp=plan_resp,
+    )
+    return _build_workflow_response(
+        result,
+        plan_resp=plan_resp,
+        saved_id=saved_id,
+        saved_conv_id=saved_conv_id,
+    )
+
+
+class _DisconnectTrackingStreamingResponse(StreamingResponse):
+    """StreamingResponse that triggers a callback immediately when the response stream ends or aborts."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        *,
+        on_close: Callable[[], None],
+        media_type: str = "text/event-stream",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 @router.post(
     "/workflow",
     response_model=WorkflowResponse,
@@ -462,6 +599,27 @@ def run_multi_agent_workflow(
     return _validate_and_execute_workflow(payload, orchestrator, repo)
 
 
+class _DisconnectTrackingStreamingResponse(StreamingResponse):
+    """StreamingResponse that triggers a callback immediately when the response stream ends or aborts."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        *,
+        on_close: Callable[[], None],
+        media_type: str = "text/event-stream",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 @router.post(
     "/workflow/stream",
     summary="Stream real-time stage progress events for a multi-agent workflow",
@@ -473,8 +631,8 @@ def run_multi_agent_workflow(
 )
 async def stream_multi_agent_workflow(
     payload: WorkflowRequest,
+    request: Request,
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
-    repo: HistoryRepository | None = Depends(get_history_repository),
 ) -> StreamingResponse:
     """Execute the multi-agent workflow in a background thread and stream real stage updates via SSE."""
     try:
@@ -485,18 +643,19 @@ async def stream_multi_agent_workflow(
             detail=str(exc),
         ) from exc
 
-    active_repo = resolve_optional_repository(repo)
-    if active_repo is not None and payload.conversation_id is not None:
-        try:
-            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
-        except Exception as exc:
-            map_db_exception(exc)
+    if payload.conversation_id is not None:
+        with _open_stream_repository(request) as precheck_repo:
+            try:
+                precheck_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+            except Exception as exc:
+                map_db_exception(exc)
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
+    disconnected = threading.Event()
 
     def _put_safely(item: dict[str, object] | None) -> None:
-        if loop.is_closed():
+        if disconnected.is_set() or loop.is_closed():
             return
         try:
             loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -509,11 +668,39 @@ async def stream_multi_agent_workflow(
 
     def worker() -> None:
         try:
-            workflow_resp = _validate_and_execute_workflow(
+            result, plan_resp = _run_orchestrator_step(
                 payload,
                 orchestrator,
-                repo,
                 stage_observer=push_event,
+            )
+            if disconnected.is_set():
+                return
+
+            saved_id: str | None = None
+            saved_conv_id: str | None = None
+            needs_persistence = (
+                (payload.save_to_history and result.research_report is not None)
+                or payload.conversation_id is not None
+            )
+            if needs_persistence:
+                # Worker opens, owns, and closes its own DB session on this thread.
+                with _open_stream_repository(request) as worker_repo:
+                    if disconnected.is_set():
+                        return
+                    saved_id, saved_conv_id = _persist_workflow_result(
+                        payload,
+                        result,
+                        worker_repo,
+                        plan_resp=plan_resp,
+                    )
+
+            if disconnected.is_set():
+                return
+            workflow_resp = _build_workflow_response(
+                result,
+                plan_resp=plan_resp,
+                saved_id=saved_id,
+                saved_conv_id=saved_conv_id,
             )
             push_event({"type": "result", "payload": workflow_resp.model_dump(mode="json")})
         except HTTPException as exc:
@@ -533,20 +720,28 @@ async def stream_multi_agent_workflow(
                 }
             )
         finally:
-            _put_safely(None)
+            if not disconnected.is_set() and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+                except RuntimeError:
+                    pass
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
 
     async def event_stream() -> AsyncIterator[str]:
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield f"data: {json.dumps(item)}\n\n"
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+        finally:
+            disconnected.set()
 
-    return StreamingResponse(
+    return _DisconnectTrackingStreamingResponse(
         event_stream(),
+        on_close=disconnected.set,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
