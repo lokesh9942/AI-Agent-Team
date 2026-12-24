@@ -1,0 +1,61 @@
+# Ignore environment files and secrets (keep safe templates only)
+.env
+**/.env
+.env.*
+**/.env.*
+!.env.example
+!frontend/.env.example
+
+# Python virtual environments and caches
+.venv/
+venv/
+env/
+**/.venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local databases and vector stores
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+chroma_db/
+.chroma/
+
+# Frontend source, Node dependencies, and build outputs (deployed separately on Vercel)
+frontend/
+node_modules/
+**/node_modules/
+dist/
+build/
+**/dist/
+**/build/
+.vite/
+
+# Git metadata, documentation, and local test suites
+.git/
+.gitignore
+.gitattributes
+backend/tests/
+README.md
+
+# Editor, OS, and temporary files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

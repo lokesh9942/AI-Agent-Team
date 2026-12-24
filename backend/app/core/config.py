@@ -10,6 +10,9 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_APP_ENV = "development"
+VALID_APP_ENVS: tuple[str, ...] = ("development", "test", "production")
+
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_TIMEOUT_SECONDS = 30.0
 DEFAULT_GEMINI_MAX_RETRIES = 2
@@ -37,6 +40,13 @@ DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
     "http://127.0.0.1:3000",
 )
 
+DEFAULT_CLERK_JWKS_CACHE_TTL_SECONDS = 300.0
+
+DEFAULT_RATE_LIMIT_PER_MINUTE = 10
+DEFAULT_RATE_LIMIT_PER_DAY = 100
+DEFAULT_RATE_LIMIT_IP_BURST_REQUESTS = 20
+DEFAULT_RATE_LIMIT_IP_BURST_WINDOW_SECONDS = 60
+
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ROOT_DIR = _BACKEND_DIR.parent
 _DEFAULT_ENV_PATHS: tuple[Path, ...] = (_BACKEND_DIR / ".env", _ROOT_DIR / ".env")
@@ -46,6 +56,10 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
         "your_gemini_api_key_here",
         "your_tavily_api_key_here",
         "your_api_key_here",
+        "your_upstash_redis_rest_url_here",
+        "your_upstash_redis_rest_token_here",
+        "https://your-instance.clerk.accounts.dev",
+        "your_clerk_issuer_here",
         "replace_me",
     }
 )
@@ -85,14 +99,26 @@ def _parse_env_file(env_path: Path) -> dict[str, str]:
     return values
 
 
-def _normalize_api_key(raw_key: str | None) -> str | None:
-    """Treat blank or placeholder API keys as unconfigured (None)."""
-    if raw_key is None:
+def _normalize_secret_or_optional(raw_value: str | None) -> str | None:
+    """Treat blank or placeholder configuration values as unconfigured (None)."""
+    if raw_value is None:
         return None
-    cleaned = raw_key.strip()
+    cleaned = raw_value.strip()
     if cleaned.lower() in _PLACEHOLDER_VALUES:
         return None
     return cleaned
+
+
+def _parse_bool_setting(name: str, raw_value: str | None, default: bool = False) -> bool:
+    """Parse strict boolean flags from environment variables."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    normalized = raw_value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{name} must be a boolean value (true or false).")
 
 
 def _parse_int_setting(
@@ -162,6 +188,24 @@ def _parse_choice_setting(
     return normalized
 
 
+def _validate_http_url_setting(
+    name: str,
+    raw_value: str | None,
+    *,
+    strip_trailing_slash: bool = True,
+) -> str | None:
+    """Validate an optional HTTP/HTTPS URL configuration setting cleanly."""
+    cleaned = _normalize_secret_or_optional(raw_value)
+    if cleaned is None:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ConfigurationError(f"{name} cannot contain whitespace or control characters.")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ConfigurationError(f"{name} must be a valid http:// or https:// URL.")
+    return cleaned.rstrip("/") if strip_trailing_slash else cleaned
+
+
 def _validate_database_url(raw_url: str | None) -> str:
     """Validate DATABASE_URL syntax without revealing database credentials."""
     if raw_url is None or not raw_url.strip():
@@ -212,10 +256,23 @@ def _parse_cors_origins(raw_origins: str | None) -> tuple[str, ...]:
     return origins
 
 
+def _parse_authorized_parties(raw_parties: str | None) -> tuple[str, ...]:
+    """Parse optional comma-separated Clerk azp origins cleanly."""
+    if raw_parties is None or not raw_parties.strip():
+        return ()
+    parties = tuple(item.strip().rstrip("/") for item in raw_parties.split(",") if item.strip())
+    for party in parties:
+        parsed = urllib.parse.urlparse(party)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ConfigurationError(f"Invalid CLERK_AUTHORIZED_PARTIES origin: '{party}'.")
+    return parties
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings with secret-safe representation."""
 
+    app_env: str = DEFAULT_APP_ENV
     gemini_api_key: str | None = field(default=None, repr=False)
     gemini_model: str = DEFAULT_GEMINI_MODEL
     gemini_timeout_seconds: float = DEFAULT_GEMINI_TIMEOUT_SECONDS
@@ -230,8 +287,24 @@ class Settings:
     web_search_depth: str = DEFAULT_WEB_SEARCH_DEPTH
     database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
     cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
+    clerk_issuer: str | None = None
+    clerk_jwks_url: str | None = None
+    clerk_audience: str | None = None
+    clerk_authorized_parties: tuple[str, ...] = ()
+    clerk_jwks_cache_ttl_seconds: float = DEFAULT_CLERK_JWKS_CACHE_TTL_SECONDS
+    upstash_redis_rest_url: str | None = field(default=None, repr=False)
+    upstash_redis_rest_token: str | None = field(default=None, repr=False)
+    rate_limit_allow_dev_passthrough: bool = False
+    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+    rate_limit_per_day: int = DEFAULT_RATE_LIMIT_PER_DAY
+    rate_limit_ip_burst_requests: int = DEFAULT_RATE_LIMIT_IP_BURST_REQUESTS
+    rate_limit_ip_burst_window_seconds: int = DEFAULT_RATE_LIMIT_IP_BURST_WINDOW_SECONDS
+    trust_proxy_headers: bool = False
 
     def __post_init__(self) -> None:
+        if self.app_env not in VALID_APP_ENVS:
+            allowed = ", ".join(VALID_APP_ENVS)
+            raise ConfigurationError(f"APP_ENV must be one of: {allowed}.")
         if not isinstance(self.gemini_model, str) or not self.gemini_model.strip():
             raise ConfigurationError("GEMINI_MODEL must be a non-empty model name.")
         if not (1.0 <= self.gemini_timeout_seconds <= 300.0):
@@ -258,6 +331,34 @@ class Settings:
         _validate_database_url(self.database_url)
         if not self.cors_origins:
             raise ConfigurationError("CORS_ORIGINS cannot be empty.")
+        if self.app_env == "production" and "*" in self.cors_origins:
+            raise ConfigurationError("Wildcard CORS origin '*' is not allowed in production.")
+        if self.clerk_issuer is not None:
+            _validate_http_url_setting("CLERK_ISSUER", self.clerk_issuer)
+        if self.clerk_jwks_url is not None:
+            _validate_http_url_setting("CLERK_JWKS_URL", self.clerk_jwks_url, strip_trailing_slash=False)
+        if not (60.0 <= self.clerk_jwks_cache_ttl_seconds <= 86400.0):
+            raise ConfigurationError("CLERK_JWKS_CACHE_TTL_SECONDS must be between 60 and 86400.")
+        if self.upstash_redis_rest_url is not None:
+            _validate_http_url_setting("UPSTASH_REDIS_REST_URL", self.upstash_redis_rest_url)
+        if self.app_env == "production" and self.rate_limit_allow_dev_passthrough:
+            raise ConfigurationError(
+                "RATE_LIMIT_ALLOW_DEV_PASSTHROUGH cannot be enabled when APP_ENV=production."
+            )
+        if isinstance(self.rate_limit_per_minute, bool) or not (1 <= self.rate_limit_per_minute <= 1000):
+            raise ConfigurationError("RATE_LIMIT_PER_MINUTE must be between 1 and 1000.")
+        if isinstance(self.rate_limit_per_day, bool) or not (1 <= self.rate_limit_per_day <= 100000):
+            raise ConfigurationError("RATE_LIMIT_PER_DAY must be between 1 and 100000.")
+        if (
+            isinstance(self.rate_limit_ip_burst_requests, bool)
+            or not (1 <= self.rate_limit_ip_burst_requests <= 5000)
+        ):
+            raise ConfigurationError("RATE_LIMIT_IP_BURST_REQUESTS must be between 1 and 5000.")
+        if (
+            isinstance(self.rate_limit_ip_burst_window_seconds, bool)
+            or not (1 <= self.rate_limit_ip_burst_window_seconds <= 3600)
+        ):
+            raise ConfigurationError("RATE_LIMIT_IP_BURST_WINDOW_SECONDS must be between 1 and 3600.")
 
     @property
     def has_gemini_api_key(self) -> bool:
@@ -295,6 +396,46 @@ class Settings:
         scheme = urllib.parse.urlparse(self.database_url).scheme.lower()
         return scheme.split("+", 1)[0] or "unknown"
 
+    @property
+    def resolved_clerk_jwks_url(self) -> str | None:
+        """Resolve Clerk JWKS endpoint from explicit CLERK_JWKS_URL or CLERK_ISSUER."""
+        if self.clerk_jwks_url:
+            return self.clerk_jwks_url
+        if self.clerk_issuer:
+            return f"{self.clerk_issuer.rstrip('/')}/.well-known/jwks.json"
+        return None
+
+    @property
+    def has_clerk_auth_config(self) -> bool:
+        """Return True when Clerk issuer and JWKS URL are configured."""
+        return bool(self.clerk_issuer and self.resolved_clerk_jwks_url)
+
+    @property
+    def clerk_auth_status(self) -> str:
+        """Return a safe Clerk authentication status string."""
+        return "configured" if self.has_clerk_auth_config else "not_configured"
+
+    @property
+    def has_upstash_config(self) -> bool:
+        """Return True when both Upstash REST URL and token are configured."""
+        return bool(self.upstash_redis_rest_url and self.upstash_redis_rest_token)
+
+    @property
+    def upstash_status(self) -> str:
+        """Return a safe Upstash rate-limiter status string without leaking secrets."""
+        return "configured" if self.has_upstash_config else "not_configured"
+
+    @property
+    def can_use_rate_limit_dev_passthrough(self) -> bool:
+        """Return True ONLY when running locally in development mode with explicit dev opt-in."""
+        if self.app_env != "development" or not self.rate_limit_allow_dev_passthrough:
+            return False
+        if os.environ.get("RENDER", "").strip().lower() == "true":
+            return False
+        if os.environ.get("VERCEL", "").strip().lower() == "true":
+            return False
+        return True
+
 
 def _resolve_setting_value(name: str, file_values: dict[str, str]) -> str | None:
     """Resolve an environment setting preferring OS env over .env file values."""
@@ -312,6 +453,13 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
     # Read from lowest priority (root .env) to highest file priority (backend/.env)
     for path in reversed(paths_to_read):
         file_values.update(_parse_env_file(path))
+
+    app_env = _parse_choice_setting(
+        "APP_ENV",
+        _resolve_setting_value("APP_ENV", file_values),
+        DEFAULT_APP_ENV,
+        VALID_APP_ENVS,
+    )
 
     raw_api_key = _resolve_setting_value("GEMINI_API_KEY", file_values)
     raw_model = _resolve_setting_value("GEMINI_MODEL", file_values) or DEFAULT_GEMINI_MODEL
@@ -378,19 +526,104 @@ def get_settings(env_paths: tuple[Path, ...] | None = None) -> Settings:
     database_url = _validate_database_url(_resolve_setting_value("DATABASE_URL", file_values))
     cors_origins = _parse_cors_origins(_resolve_setting_value("CORS_ORIGINS", file_values))
 
+    clerk_issuer = _validate_http_url_setting(
+        "CLERK_ISSUER",
+        _resolve_setting_value("CLERK_ISSUER", file_values),
+        strip_trailing_slash=True,
+    )
+    clerk_jwks_url = _validate_http_url_setting(
+        "CLERK_JWKS_URL",
+        _resolve_setting_value("CLERK_JWKS_URL", file_values),
+        strip_trailing_slash=False,
+    )
+    clerk_audience = _normalize_secret_or_optional(
+        _resolve_setting_value("CLERK_AUDIENCE", file_values)
+    )
+    clerk_authorized_parties = _parse_authorized_parties(
+        _resolve_setting_value("CLERK_AUTHORIZED_PARTIES", file_values)
+    )
+    clerk_jwks_cache_ttl_seconds = _parse_float_setting(
+        "CLERK_JWKS_CACHE_TTL_SECONDS",
+        _resolve_setting_value("CLERK_JWKS_CACHE_TTL_SECONDS", file_values),
+        DEFAULT_CLERK_JWKS_CACHE_TTL_SECONDS,
+        min_value=60.0,
+        max_value=86400.0,
+    )
+
+    upstash_redis_rest_url = _validate_http_url_setting(
+        "UPSTASH_REDIS_REST_URL",
+        _resolve_setting_value("UPSTASH_REDIS_REST_URL", file_values),
+        strip_trailing_slash=True,
+    )
+    upstash_redis_rest_token = _normalize_secret_or_optional(
+        _resolve_setting_value("UPSTASH_REDIS_REST_TOKEN", file_values)
+    )
+    rate_limit_allow_dev_passthrough = _parse_bool_setting(
+        "RATE_LIMIT_ALLOW_DEV_PASSTHROUGH",
+        _resolve_setting_value("RATE_LIMIT_ALLOW_DEV_PASSTHROUGH", file_values),
+        default=False,
+    )
+    rate_limit_per_minute = _parse_int_setting(
+        "RATE_LIMIT_PER_MINUTE",
+        _resolve_setting_value("RATE_LIMIT_PER_MINUTE", file_values),
+        DEFAULT_RATE_LIMIT_PER_MINUTE,
+        min_value=1,
+        max_value=1000,
+    )
+    rate_limit_per_day = _parse_int_setting(
+        "RATE_LIMIT_PER_DAY",
+        _resolve_setting_value("RATE_LIMIT_PER_DAY", file_values),
+        DEFAULT_RATE_LIMIT_PER_DAY,
+        min_value=1,
+        max_value=100000,
+    )
+    rate_limit_ip_burst_requests = _parse_int_setting(
+        "RATE_LIMIT_IP_BURST_REQUESTS",
+        _resolve_setting_value("RATE_LIMIT_IP_BURST_REQUESTS", file_values),
+        DEFAULT_RATE_LIMIT_IP_BURST_REQUESTS,
+        min_value=1,
+        max_value=5000,
+    )
+    rate_limit_ip_burst_window_seconds = _parse_int_setting(
+        "RATE_LIMIT_IP_BURST_WINDOW_SECONDS",
+        _resolve_setting_value("RATE_LIMIT_IP_BURST_WINDOW_SECONDS", file_values),
+        DEFAULT_RATE_LIMIT_IP_BURST_WINDOW_SECONDS,
+        min_value=1,
+        max_value=3600,
+    )
+    trust_proxy_headers = _parse_bool_setting(
+        "TRUST_PROXY_HEADERS",
+        _resolve_setting_value("TRUST_PROXY_HEADERS", file_values),
+        default=False,
+    )
+
     return Settings(
-        gemini_api_key=_normalize_api_key(raw_api_key),
+        app_env=app_env,
+        gemini_api_key=_normalize_secret_or_optional(raw_api_key),
         gemini_model=clean_model,
         gemini_timeout_seconds=timeout_seconds,
         gemini_max_retries=max_retries,
         gemini_retry_delay_seconds=retry_delay_seconds,
         gemini_max_output_tokens=max_output_tokens,
         gemini_thinking_level=thinking_level,
-        tavily_api_key=_normalize_api_key(raw_tavily_key),
+        tavily_api_key=_normalize_secret_or_optional(raw_tavily_key),
         web_search_provider=web_search_provider,
         web_search_max_results=web_search_max_results,
         web_search_timeout_seconds=web_search_timeout_seconds,
         web_search_depth=web_search_depth,
         database_url=database_url,
         cors_origins=cors_origins,
+        clerk_issuer=clerk_issuer,
+        clerk_jwks_url=clerk_jwks_url,
+        clerk_audience=clerk_audience,
+        clerk_authorized_parties=clerk_authorized_parties,
+        clerk_jwks_cache_ttl_seconds=clerk_jwks_cache_ttl_seconds,
+        upstash_redis_rest_url=upstash_redis_rest_url,
+        upstash_redis_rest_token=upstash_redis_rest_token,
+        rate_limit_allow_dev_passthrough=rate_limit_allow_dev_passthrough,
+        rate_limit_per_minute=rate_limit_per_minute,
+        rate_limit_per_day=rate_limit_per_day,
+        rate_limit_ip_burst_requests=rate_limit_ip_burst_requests,
+        rate_limit_ip_burst_window_seconds=rate_limit_ip_burst_window_seconds,
+        trust_proxy_headers=trust_proxy_headers,
     )

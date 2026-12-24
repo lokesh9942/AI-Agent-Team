@@ -5,10 +5,16 @@ import {
   API_BASE_URL,
   ApiClientError,
   addConversationMessage,
+  checkHealth,
   extractErrorMessage,
+  isUnauthorizedError,
+  listConversations,
   parseSseDataBlock,
+  resolveApiConfig,
+  runPlan,
   runResearch,
   runWorkflowStream,
+  setApiTokenProvider,
 } from "../src/services/api.ts";
 
 function buildWorkflowResult(overrides?: Partial<WorkflowResponse>): WorkflowResponse {
@@ -145,8 +151,10 @@ test("runWorkflowStream parses chunked SSE events cleanly across split boundarie
     })) as typeof fetch;
 
   const seenEvents: WorkflowStreamEvent[] = [];
-  const result = await runWorkflowStream({ question: expectedResult.question }, (evt) =>
-    seenEvents.push(evt)
+  const result = await runWorkflowStream(
+    { question: expectedResult.question },
+    (evt) => seenEvents.push(evt),
+    { token: "test-jwt-token" }
   );
 
   assert.equal(seenEvents.length, 2);
@@ -171,7 +179,7 @@ test("runWorkflowStream does not retry /workflow on domain 404 (missing conversa
   }) as typeof fetch;
 
   await assert.rejects(
-    () => runWorkflowStream({ question: "Explain ACID", conversation_id: "missing-id" }),
+    () => runWorkflowStream({ question: "Explain ACID", conversation_id: "missing-id" }, undefined, { token: "test-jwt-token" }),
     (err: unknown) =>
       err instanceof ApiClientError &&
       err.statusCode === 404 &&
@@ -197,7 +205,9 @@ test("runWorkflowStream does not retry /workflow on domain 404 (missing conversa
     });
   }) as typeof fetch;
 
-  const fallbackResp = await runWorkflowStream({ question: fallbackResult.question });
+  const fallbackResp = await runWorkflowStream({ question: fallbackResult.question }, undefined, {
+    token: "test-jwt-token",
+  });
   assert.equal(fallbackResp.execution_status, "completed");
   assert.deepEqual(fallbackUrls, [
     "http://127.0.0.1:8000/workflow/stream",
@@ -227,7 +237,7 @@ test("runWorkflowStream cancels reader on mid-stream SSE error and fails clearly
     )) as typeof fetch;
 
   await assert.rejects(
-    () => runWorkflowStream({ question: "Explain ACID" }),
+    () => runWorkflowStream({ question: "Explain ACID" }, undefined, { token: "test-jwt-token" }),
     (err: unknown) =>
       err instanceof ApiClientError &&
       err.statusCode === 500 &&
@@ -245,7 +255,7 @@ test("runWorkflowStream cancels reader on mid-stream SSE error and fails clearly
     )) as typeof fetch;
 
   await assert.rejects(
-    () => runWorkflowStream({ question: "Explain ACID" }),
+    () => runWorkflowStream({ question: "Explain ACID" }, undefined, { token: "test-jwt-token" }),
     (err: unknown) =>
       err instanceof ApiClientError && /before returning final results/i.test(err.message)
   );
@@ -264,7 +274,7 @@ test("AbortError is preserved instead of masked as an unreachable backend error"
   }) as typeof fetch;
 
   await assert.rejects(
-    () => runResearch({ question: "Explain ACID" }),
+    () => runResearch({ question: "Explain ACID" }, { token: "test-jwt-token" }),
     (err: unknown) => err instanceof Error && err.name === "AbortError"
   );
 });
@@ -293,13 +303,147 @@ test("addConversationMessage serializes workflow snapshot when provided and omit
     );
   }) as typeof fetch;
 
-  await addConversationMessage("c-1", "assistant", "Saved text", "r-1", null);
+  await addConversationMessage("c-1", "assistant", "Saved text", "r-1", null, {
+    token: "test-jwt-token",
+  });
   const wf = buildWorkflowResult();
-  await addConversationMessage("c-1", "assistant", "Saved workflow", "r-1", wf);
+  await addConversationMessage("c-1", "assistant", "Saved workflow", "r-1", wf, {
+    token: "test-jwt-token",
+  });
 
   const firstPayload = JSON.parse(sentBodies[0]) as Record<string, unknown>;
   assert.equal("workflow" in firstPayload, false);
 
   const secondPayload = JSON.parse(sentBodies[1]) as { workflow?: WorkflowResponse };
   assert.equal(secondPayload.workflow?.workflow_type, "research_only");
+});
+
+test("resolveApiConfig keeps localhost default in dev/test and blocks localhost or missing URL in production", () => {
+  assert.deepEqual(resolveApiConfig(undefined), {
+    baseUrl: "http://127.0.0.1:8000",
+    configError: null,
+  });
+
+  assert.deepEqual(
+    resolveApiConfig({ VITE_API_BASE_URL: "https://api.example.com/", PROD: true }),
+    {
+      baseUrl: "https://api.example.com",
+      configError: null,
+    }
+  );
+
+  const missingProd = resolveApiConfig({ PROD: true });
+  assert.equal(missingProd.baseUrl, "");
+  assert.match(missingProd.configError ?? "", /VITE_API_BASE_URL is not configured/i);
+
+  const localhostProd = resolveApiConfig({
+    VITE_API_BASE_URL: "http://localhost:8000",
+    PROD: true,
+  });
+  assert.equal(localhostProd.baseUrl, "");
+  assert.match(localhostProd.configError ?? "", /cannot point to localhost/i);
+
+  const loopbackProd = resolveApiConfig({
+    VITE_API_BASE_URL: "http://127.0.0.1:8000/",
+    PROD: true,
+  });
+  assert.equal(loopbackProd.baseUrl, "");
+  assert.match(loopbackProd.configError ?? "", /cannot point to localhost/i);
+});
+
+test("API client attaches Bearer token on REST and SSE calls, keeps /health public, and handles 401/429", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    setApiTokenProvider(null);
+  });
+
+  // 1. Missing session token fails closed locally with 401 before hitting backend.
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => listConversations(),
+    (err: unknown) => isUnauthorizedError(err)
+  );
+  assert.equal(fetchCalled, false);
+
+  // 2. Public /health succeeds without Authorization header.
+  const capturedCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    capturedCalls.push({ url: String(input), headers });
+    return new Response(
+      JSON.stringify({ status: "ok", service: "AI Agent Team Backend", version: "0.1.0" }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  const health = await checkHealth();
+  assert.equal(health.status, "ok");
+  assert.equal("Authorization" in capturedCalls[0].headers, false);
+
+  // 3. Registered Clerk token provider attaches Authorization: Bearer <jwt> to /plan & /workflow/stream.
+  setApiTokenProvider(async () => "clerk-jwt-token-xyz");
+  capturedCalls.length = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    capturedCalls.push({ url, headers });
+    if (url.endsWith("/workflow/stream")) {
+      const resultFrame = JSON.stringify({ type: "result", payload: buildWorkflowResult() });
+      return new Response(makeChunkedSseStream([`data: ${resultFrame}\n\n`]), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        question: "Explain TCP",
+        primary_agent: "research",
+        intent: "research",
+        reasoning: "Direct lookup",
+        mode: "rule_based",
+        task_type: "fact_lookup",
+        workflow_type: "research_only",
+        selected_agents: ["research"],
+        workflow: [],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  await runPlan({ question: "Explain TCP" });
+  const wf = await runWorkflowStream({ question: "Explain TCP" });
+  assert.equal(wf.execution_status, "completed");
+  assert.equal(capturedCalls[0].headers.Authorization, "Bearer clerk-jwt-token-xyz");
+  assert.equal(capturedCalls[1].headers.Authorization, "Bearer clerk-jwt-token-xyz");
+
+  // 4. HTTP 429 includes Retry-After guidance and HTTP 401 triggers isUnauthorizedError.
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Per-minute limit exceeded." }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "42" },
+    })) as typeof fetch;
+
+  await assert.rejects(
+    () => runResearch({ question: "Explain TCP" }),
+    (err: unknown) =>
+      err instanceof ApiClientError && err.statusCode === 429 && /42/.test(err.message)
+  );
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Session token has expired." }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  await assert.rejects(
+    () => listConversations(),
+    (err: unknown) => isUnauthorizedError(err)
+  );
 });

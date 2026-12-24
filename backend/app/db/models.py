@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -37,15 +38,26 @@ class ResearchHistoryORM(Base):
     """Persistent storage for structured ResearchReport records."""
 
     __tablename__ = "research_history"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id",
+            "content_hash",
+            name="uq_research_history_owner_content_hash",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
         primary_key=True,
         default=lambda: str(uuid.uuid4()),
     )
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
+    )
     content_hash: Mapped[str] = mapped_column(
         String(64),
-        unique=True,
         index=True,
         nullable=False,
     )
@@ -90,6 +102,11 @@ class ConversationORM(Base):
         String(36),
         primary_key=True,
         default=lambda: str(uuid.uuid4()),
+    )
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

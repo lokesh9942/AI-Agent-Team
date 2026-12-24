@@ -108,12 +108,171 @@ def get_engine(
         return cached
 
 
+def _migrate_sqlite_schema_if_needed(engine: Engine) -> None:
+    """Safely upgrade pre-Day-14 SQLite tables while preserving legacy unowned records."""
+    if not str(engine.url).startswith("sqlite"):
+        return
+
+    raw_conn = engine.raw_connection()
+    try:
+        cur = raw_conn.cursor()
+        tables = {
+            row[0]
+            for row in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+
+        if "conversations" in tables:
+            conv_cols = {
+                row[1]
+                for row in cur.execute("PRAGMA table_info('conversations')").fetchall()
+            }
+            if "owner_user_id" not in conv_cols:
+                cur.execute("ALTER TABLE conversations ADD COLUMN owner_user_id VARCHAR(128)")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_conversations_owner_user_id "
+                    "ON conversations (owner_user_id)"
+                )
+                raw_conn.commit()
+
+        if "research_history" in tables:
+            rh_cols = {
+                row[1]
+                for row in cur.execute("PRAGMA table_info('research_history')").fetchall()
+            }
+            has_owner_col = "owner_user_id" in rh_cols
+
+            has_legacy_single_hash_unique = False
+            has_composite_owner_hash_unique = False
+            for idx_row in cur.execute("PRAGMA index_list('research_history')").fetchall():
+                idx_name = str(idx_row[1])
+                is_unique = bool(idx_row[2])
+                if not is_unique:
+                    continue
+                escaped_idx = idx_name.replace('"', '""')
+                idx_cols = [
+                    str(col_row[2])
+                    for col_row in cur.execute(f'PRAGMA index_info("{escaped_idx}")').fetchall()
+                ]
+                if idx_cols == ["content_hash"]:
+                    has_legacy_single_hash_unique = True
+                if len(idx_cols) == 2 and set(idx_cols) == {"owner_user_id", "content_hash"}:
+                    has_composite_owner_hash_unique = True
+
+            needs_rebuild = (
+                (not has_owner_col)
+                or has_legacy_single_hash_unique
+                or (not has_composite_owner_hash_unique)
+            )
+            if needs_rebuild:
+                # Ensure no transaction is active before disabling foreign keys temporarily.
+                raw_conn.rollback()
+                cur.execute("PRAGMA foreign_keys=OFF")
+                fk_state = cur.execute("PRAGMA foreign_keys").fetchone()
+                if fk_state and int(fk_state[0]) != 0:
+                    raise DatabaseError("Unable to enter safe SQLite migration mode.")
+
+                owner_select = "owner_user_id" if has_owner_col else "NULL"
+                cur.execute("BEGIN IMMEDIATE")
+                orig_count = int(
+                    cur.execute("SELECT COUNT(*) FROM research_history").fetchone()[0]
+                )
+                cur.execute("DROP TABLE IF EXISTS _research_history_new")
+                cur.execute(
+                    """
+                    CREATE TABLE _research_history_new (
+                        id VARCHAR(36) NOT NULL,
+                        owner_user_id VARCHAR(128),
+                        content_hash VARCHAR(64) NOT NULL,
+                        question TEXT NOT NULL,
+                        title VARCHAR(500) NOT NULL,
+                        request_summary TEXT NOT NULL,
+                        sections_json JSON NOT NULL,
+                        conclusion TEXT NOT NULL,
+                        mode VARCHAR(100) NOT NULL,
+                        model VARCHAR(150) NOT NULL,
+                        web_search_used BOOLEAN NOT NULL,
+                        sources_json JSON NOT NULL,
+                        knowledge_basis VARCHAR(100) NOT NULL,
+                        sources_opened_verified BOOLEAN NOT NULL,
+                        source_verification_note TEXT NOT NULL,
+                        created_at DATETIME NOT NULL,
+                        PRIMARY KEY (id),
+                        CONSTRAINT uq_research_history_owner_content_hash
+                            UNIQUE (owner_user_id, content_hash)
+                    )
+                    """
+                )
+                cur.execute(
+                    f"""
+                    INSERT INTO _research_history_new (
+                        id, owner_user_id, content_hash, question, title, request_summary,
+                        sections_json, conclusion, mode, model, web_search_used,
+                        sources_json, knowledge_basis, sources_opened_verified,
+                        source_verification_note, created_at
+                    )
+                    SELECT
+                        id, {owner_select}, content_hash, question, title, request_summary,
+                        sections_json, conclusion, mode, model, web_search_used,
+                        sources_json, knowledge_basis, sources_opened_verified,
+                        source_verification_note, created_at
+                    FROM research_history
+                    """
+                )
+                new_count = int(
+                    cur.execute("SELECT COUNT(*) FROM _research_history_new").fetchone()[0]
+                )
+                if new_count != orig_count:
+                    raise DatabaseError("SQLite migration row-count verification failed.")
+
+                cur.execute("DROP TABLE research_history")
+                cur.execute("ALTER TABLE _research_history_new RENAME TO research_history")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_research_history_owner_user_id "
+                    "ON research_history (owner_user_id)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_research_history_content_hash "
+                    "ON research_history (content_hash)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_research_history_created_at "
+                    "ON research_history (created_at)"
+                )
+                raw_conn.commit()
+
+                cur.execute("PRAGMA foreign_keys=ON")
+                violations = cur.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise DatabaseError("SQLite migration detected foreign key integrity violations.")
+    except DatabaseError:
+        try:
+            raw_conn.rollback()
+        except Exception:
+            pass
+        raise
+    except (SQLAlchemyError, OSError, ValueError, Exception) as exc:
+        try:
+            raw_conn.rollback()
+        except Exception:
+            pass
+        raise DatabaseError("Failed to migrate SQLite database schema safely.") from exc
+    finally:
+        try:
+            cur = raw_conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON")
+        except Exception:
+            pass
+        raw_conn.close()
+
+
 def init_database(
     settings: Settings | None = None,
     *,
     database_url: str | None = None,
 ) -> Engine:
-    """Create all database tables if they do not exist yet and return the Engine."""
+    """Safely migrate existing tables, create missing tables, and return the Engine."""
     # Ensure ORM models are registered on Base.metadata before create_all.
     import app.db.models  # noqa: F401
 
@@ -121,12 +280,15 @@ def init_database(
     engine = get_engine(settings, database_url=database_url)
 
     try:
-        Base.metadata.create_all(bind=engine)
+        with _LOCK:
+            _migrate_sqlite_schema_if_needed(engine)
+            Base.metadata.create_all(bind=engine)
+            _INITIALIZED_URLS.add(resolved_url)
+    except DatabaseError:
+        raise
     except (SQLAlchemyError, OSError) as exc:
         raise DatabaseError("Failed to initialize database tables.") from exc
 
-    with _LOCK:
-        _INITIALIZED_URLS.add(resolved_url)
     return engine
 
 

@@ -12,6 +12,8 @@ from app.agents import (
     TeamManagerAgent,
     WorkflowType,
 )
+from app.api.dependencies import get_current_user
+from app.core import AuthenticatedUser
 
 router = APIRouter(tags=["Planning"])
 
@@ -67,14 +69,18 @@ class PlanResponse(BaseModel):
     summary="Create a dynamic multi-agent research or study workflow plan",
     responses={
         400: {"description": "Question or workflow_type is empty or invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         500: {"description": "Unexpected error while planning the workflow."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def create_agent_plan(
     payload: PlanRequest,
     manager: TeamManagerAgent = Depends(get_team_manager),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> PlanResponse:
     """Classify a request, select only needed specialists, and return the workflow plan."""
+    del current_user
     try:
         team_plan = manager.create_plan(
             payload.question,

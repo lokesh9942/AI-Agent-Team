@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Layers, LayoutDashboard, Menu, Server } from "lucide-react";
+import { SignOutButton, UserButton, useAuth } from "@clerk/react";
+import { Layers, LayoutDashboard, LogOut, Menu, Server } from "lucide-react";
 import { ChatThread, type ThreadTurn } from "./components/ChatThread";
 import { DashboardView } from "./components/DashboardView";
 import { PromptInput } from "./components/PromptInput";
@@ -13,11 +14,13 @@ import {
   deleteHistoryItem,
   getConversationDetail,
   getHistoryItem,
+  isUnauthorizedError,
   listConversations,
   listHistory,
   runPlan,
   runResearch,
   runWorkflowStream,
+  setApiTokenProvider,
 } from "./services/api";
 import type {
   ConversationMessage,
@@ -70,6 +73,7 @@ function buildConversationTitle(question: string): string {
 }
 
 export function App() {
+  const { getToken, isLoaded: isAuthLoaded, isSignedIn } = useAuth();
   const [activeView, setActiveView] = useState<WorkspaceView>("dashboard");
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -108,6 +112,28 @@ export function App() {
   const [isLoadingThread, setIsLoadingThread] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
+  const [sessionExpiredError, setSessionExpiredError] = useState<string | null>(null);
+
+  const handleSessionExpired = useCallback((message?: string) => {
+    setConversations([]);
+    setConversationsTotal(null);
+    setConversationsHasMore(false);
+    setHistoryItems([]);
+    setHistoryTotal(null);
+    setHistoryHasMore(false);
+    setActiveConversationId(null);
+    setActiveConversationTitle(null);
+    setActiveMessages(null);
+    setLinkedReportsById({});
+    setWorkflowsByMessageId({});
+    setWorkflowsByResearchId({});
+    setSelectedHistoryReport(null);
+    setSessionTurns([]);
+    setPlanPreview(null);
+    const detail = message || "Your session has expired. Please sign in again.";
+    setSessionExpiredError(detail);
+    setRequestError(detail);
+  }, []);
 
   const loadSidebarData = useCallback(async () => {
     setIsLoadingSidebar(true);
@@ -126,16 +152,21 @@ export function App() {
       setHistoryItems(histResult.items);
       setHistoryTotal(histResult.total);
       setHistoryHasMore(histResult.has_more);
+      setSessionExpiredError(null);
     } catch (err) {
-      setBackendOnline(false);
-      setHealthInfo(null);
-      setSidebarError(
-        err instanceof Error ? err.message : "Unable to load history from backend."
-      );
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setBackendOnline(false);
+        setHealthInfo(null);
+        setSidebarError(
+          err instanceof Error ? err.message : "Unable to load history from backend."
+        );
+      }
     } finally {
       setIsLoadingSidebar(false);
     }
-  }, []);
+  }, [handleSessionExpired]);
 
   const handleLoadMoreConversations = async () => {
     if (isLoadingMore || !conversationsHasMore) return;
@@ -150,9 +181,13 @@ export function App() {
       setConversationsTotal(nextPage.total);
       setConversationsHasMore(nextPage.has_more);
     } catch (err) {
-      setSidebarError(
-        err instanceof Error ? err.message : "Unable to load older conversations."
-      );
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setSidebarError(
+          err instanceof Error ? err.message : "Unable to load older conversations."
+        );
+      }
     } finally {
       setIsLoadingMore(false);
     }
@@ -171,17 +206,29 @@ export function App() {
       setHistoryTotal(nextPage.total);
       setHistoryHasMore(nextPage.has_more);
     } catch (err) {
-      setSidebarError(
-        err instanceof Error ? err.message : "Unable to load older research reports."
-      );
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setSidebarError(
+          err instanceof Error ? err.message : "Unable to load older research reports."
+        );
+      }
     } finally {
       setIsLoadingMore(false);
     }
   };
 
   useEffect(() => {
+    if (!isAuthLoaded || !isSignedIn) {
+      setApiTokenProvider(null);
+      return;
+    }
+    setApiTokenProvider(() => getToken());
     void loadSidebarData();
-  }, [loadSidebarData]);
+    return () => {
+      setApiTokenProvider(null);
+    };
+  }, [getToken, isAuthLoaded, isSignedIn, loadSidebarData]);
 
   const handleNewResearch = () => {
     setActiveView("workspace");
@@ -265,7 +312,11 @@ export function App() {
         setLinkedReportsById((prev) => ({ ...prev, ...mapped }));
       }
     } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Failed to load conversation.");
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setRequestError(err instanceof Error ? err.message : "Failed to load conversation.");
+      }
     } finally {
       setIsLoadingThread(false);
     }
@@ -285,25 +336,36 @@ export function App() {
       const report = await getHistoryItem(researchId);
       setSelectedHistoryReport(report);
     } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Failed to load saved report.");
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setRequestError(err instanceof Error ? err.message : "Failed to load saved report.");
+      }
     } finally {
       setIsLoadingThread(false);
     }
   };
 
   const handleCreateNamedConversation = async (title: string) => {
-    const created = await createConversation(title);
-    setConversations((prev) => [created, ...prev]);
-    setConversationsTotal((prev) => (prev !== null ? prev + 1 : 1));
-    setActiveView("workspace");
-    setActiveConversationId(created.id);
-    setActiveConversationTitle(created.title);
-    setActiveMessages([]);
-    setSelectedHistoryReport(null);
-    setPlanPreview(null);
-    setSessionTurns([]);
-    setProgressTracker(createIdleProgressState());
-    setRequestError(null);
+    try {
+      const created = await createConversation(title);
+      setConversations((prev) => [created, ...prev]);
+      setConversationsTotal((prev) => (prev !== null ? prev + 1 : 1));
+      setActiveView("workspace");
+      setActiveConversationId(created.id);
+      setActiveConversationTitle(created.title);
+      setActiveMessages([]);
+      setSelectedHistoryReport(null);
+      setPlanPreview(null);
+      setSessionTurns([]);
+      setProgressTracker(createIdleProgressState());
+      setRequestError(null);
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      }
+      throw err;
+    }
   };
 
   const handleDeleteConversation = async (conversationId: string) => {
@@ -315,7 +377,11 @@ export function App() {
         handleNewResearch();
       }
     } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Failed to delete conversation.");
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setRequestError(err instanceof Error ? err.message : "Failed to delete conversation.");
+      }
     }
   };
 
@@ -331,7 +397,11 @@ export function App() {
         setSelectedHistoryReport(null);
       }
     } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Failed to delete saved report.");
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        setRequestError(err instanceof Error ? err.message : "Failed to delete saved report.");
+      }
     }
   };
 
@@ -353,9 +423,12 @@ export function App() {
         workflow
       );
       return { conversation: createdConv, assistantMessageId: assistantMsg.id };
-    } catch {
+    } catch (err) {
       if (createdConv) {
         await deleteConversation(createdConv.id).catch(() => {});
+      }
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
       }
       return null;
     }
@@ -374,8 +447,12 @@ export function App() {
       setPlanPreview(plan);
       setProgressTracker(fromPlanResponse(plan));
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to plan agent workflow.";
-      setRequestError(message);
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        const message = err instanceof Error ? err.message : "Failed to plan agent workflow.";
+        setRequestError(message);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -436,9 +513,13 @@ export function App() {
 
         await loadSidebarData();
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Backend request failed.";
-        setProgressTracker((prev) => failResearchProgressState(prev, message));
-        setRequestError(message);
+        if (isUnauthorizedError(err)) {
+          handleSessionExpired(err instanceof Error ? err.message : undefined);
+        } else {
+          const message = err instanceof Error ? err.message : "Backend request failed.";
+          setProgressTracker((prev) => failResearchProgressState(prev, message));
+          setRequestError(message);
+        }
       } finally {
         setIsSubmitting(false);
       }
@@ -539,13 +620,17 @@ export function App() {
 
       await loadSidebarData();
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Backend workflow request failed.";
-      setRequestError(message);
-      setProgressTracker((prev) => ({
-        ...prev,
-        executionStatus: "failed",
-        error: message,
-      }));
+      if (isUnauthorizedError(err)) {
+        handleSessionExpired(err instanceof Error ? err.message : undefined);
+      } else {
+        const message = err instanceof Error ? err.message : "Backend workflow request failed.";
+        setRequestError(message);
+        setProgressTracker((prev) => ({
+          ...prev,
+          executionStatus: "failed",
+          error: message,
+        }));
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -679,8 +764,40 @@ export function App() {
                     : "Checking..."}
               </span>
             </div>
+
+            <div className="flex items-center gap-2">
+              <UserButton />
+              <SignOutButton>
+                <button
+                  type="button"
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 hover:text-white"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">Sign Out</span>
+                </button>
+              </SignOutButton>
+            </div>
           </div>
         </header>
+
+        {sessionExpiredError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-xs text-amber-200 sm:px-6"
+          >
+            <span>{sessionExpiredError}</span>
+            <SignOutButton>
+              <button
+                type="button"
+                className="shrink-0 rounded-lg bg-amber-500/20 px-2.5 py-1 font-medium text-amber-100 hover:bg-amber-500/30"
+              >
+                Re-authenticate
+              </button>
+            </SignOutButton>
+          </div>
+        )}
 
         {/* Scrollable Content View */}
         <main className="flex-1 overflow-y-auto">

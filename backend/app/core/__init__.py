@@ -1,6 +1,9 @@
-"""Core configuration utilities for AI Agent Team."""
+"""Core configuration, authentication, and rate-limiting utilities."""
 
+from app.core.auth import AuthenticatedUser, AuthenticationError, ClerkJWTVerifier, clear_jwks_cache
 from app.core.config import (
+    DEFAULT_APP_ENV,
+    DEFAULT_CLERK_JWKS_CACHE_TTL_SECONDS,
     DEFAULT_CORS_ORIGINS,
     DEFAULT_DATABASE_URL,
     DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
@@ -9,10 +12,15 @@ from app.core.config import (
     DEFAULT_GEMINI_RETRY_DELAY_SECONDS,
     DEFAULT_GEMINI_THINKING_LEVEL,
     DEFAULT_GEMINI_TIMEOUT_SECONDS,
+    DEFAULT_RATE_LIMIT_IP_BURST_REQUESTS,
+    DEFAULT_RATE_LIMIT_IP_BURST_WINDOW_SECONDS,
+    DEFAULT_RATE_LIMIT_PER_DAY,
+    DEFAULT_RATE_LIMIT_PER_MINUTE,
     DEFAULT_WEB_SEARCH_DEPTH,
     DEFAULT_WEB_SEARCH_MAX_RESULTS,
     DEFAULT_WEB_SEARCH_PROVIDER,
     DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+    VALID_APP_ENVS,
     VALID_THINKING_LEVELS,
     VALID_WEB_SEARCH_DEPTHS,
     VALID_WEB_SEARCH_PROVIDERS,
@@ -20,9 +28,20 @@ from app.core.config import (
     Settings,
     get_settings,
 )
+from app.core.rate_limit import (
+    RateLimitDecision,
+    UpstashRateLimitService,
+    clear_rate_limiter_cache,
+    extract_client_ip,
+)
 
 __all__ = [
+    "AuthenticatedUser",
+    "AuthenticationError",
+    "ClerkJWTVerifier",
     "ConfigurationError",
+    "DEFAULT_APP_ENV",
+    "DEFAULT_CLERK_JWKS_CACHE_TTL_SECONDS",
     "DEFAULT_CORS_ORIGINS",
     "DEFAULT_DATABASE_URL",
     "DEFAULT_GEMINI_MAX_OUTPUT_TOKENS",
@@ -31,13 +50,23 @@ __all__ = [
     "DEFAULT_GEMINI_RETRY_DELAY_SECONDS",
     "DEFAULT_GEMINI_THINKING_LEVEL",
     "DEFAULT_GEMINI_TIMEOUT_SECONDS",
+    "DEFAULT_RATE_LIMIT_IP_BURST_REQUESTS",
+    "DEFAULT_RATE_LIMIT_IP_BURST_WINDOW_SECONDS",
+    "DEFAULT_RATE_LIMIT_PER_DAY",
+    "DEFAULT_RATE_LIMIT_PER_MINUTE",
     "DEFAULT_WEB_SEARCH_DEPTH",
     "DEFAULT_WEB_SEARCH_MAX_RESULTS",
     "DEFAULT_WEB_SEARCH_PROVIDER",
     "DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS",
+    "RateLimitDecision",
     "Settings",
+    "UpstashRateLimitService",
+    "VALID_APP_ENVS",
     "VALID_THINKING_LEVELS",
     "VALID_WEB_SEARCH_DEPTHS",
     "VALID_WEB_SEARCH_PROVIDERS",
+    "clear_jwks_cache",
+    "clear_rate_limiter_cache",
+    "extract_client_ip",
     "get_settings",
 ]

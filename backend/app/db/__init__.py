@@ -21,6 +21,7 @@ from app.db.models import (
 )
 from app.db.repository import (
     MAX_MESSAGE_CONTENT_LENGTH,
+    MAX_OWNER_USER_ID_LENGTH,
     MAX_RESEARCH_TITLE_LENGTH,
     MAX_TITLE_LENGTH,
     HistoryRepository,
@@ -28,6 +29,7 @@ from app.db.repository import (
     ensure_utc,
     orm_to_research_report,
     validate_non_empty_text,
+    validate_owner_user_id,
     validate_uuid_str,
 )
 
@@ -40,6 +42,7 @@ __all__ = [
     "HistoryRepository",
     "InvalidIdentifierError",
     "MAX_MESSAGE_CONTENT_LENGTH",
+    "MAX_OWNER_USER_ID_LENGTH",
     "MAX_RESEARCH_TITLE_LENGTH",
     "MAX_TITLE_LENGTH",
     "MessageRole",
@@ -55,5 +58,6 @@ __all__ = [
     "orm_to_research_report",
     "reset_database_cache",
     "validate_non_empty_text",
+    "validate_owner_user_id",
     "validate_uuid_str",
 ]

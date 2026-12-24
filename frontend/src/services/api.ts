@@ -1,3 +1,4 @@
+import { AuthSessionError, acquireSessionToken } from "../utils/authState.ts";
 import type {
   ConversationDetailResponse,
   ConversationListResponse,
@@ -19,10 +20,95 @@ import type {
   WorkflowStreamEvent,
 } from "../types/api";
 
-const RAW_BASE_URL =
-  ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL?.trim() ||
-    "http://127.0.0.1:8000");
-export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, "");
+declare const __ALLOW_LOCAL_API_FALLBACK__: boolean | undefined;
+
+export interface ApiConfigResolution {
+  baseUrl: string;
+  configError: string | null;
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower === "0.0.0.0" ||
+    lower === "::1" ||
+    lower === "[::1]" ||
+    lower.startsWith("127.")
+  );
+}
+
+/**
+ * Resolve the API base URL cleanly while guaranteeing production builds never fall back to localhost.
+ */
+export function resolveApiConfig(env?: {
+  VITE_API_BASE_URL?: string;
+  PROD?: boolean;
+}): ApiConfigResolution {
+  const raw = (env?.VITE_API_BASE_URL ?? "").trim();
+  const isProd = Boolean(env?.PROD);
+
+  if (isProd) {
+    if (!raw) {
+      return {
+        baseUrl: "",
+        configError:
+          "VITE_API_BASE_URL is not configured for production. Set it to your deployed backend URL (https://...) in Vercel Environment Variables and redeploy.",
+      };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return {
+        baseUrl: "",
+        configError: "VITE_API_BASE_URL must be a valid https:// or http:// URL in production.",
+      };
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        baseUrl: "",
+        configError: "VITE_API_BASE_URL must use http:// or https:// in production.",
+      };
+    }
+
+    if (isLocalHostname(parsed.hostname)) {
+      return {
+        baseUrl: "",
+        configError: "VITE_API_BASE_URL cannot point to localhost or 127.0.0.1 in production.",
+      };
+    }
+
+    return {
+      baseUrl: raw.replace(/\/+$/, ""),
+      configError: null,
+    };
+  }
+
+  const allowLocalFallback =
+    typeof __ALLOW_LOCAL_API_FALLBACK__ === "undefined" || __ALLOW_LOCAL_API_FALLBACK__;
+  if (allowLocalFallback) {
+    return {
+      baseUrl: (raw || "http://127.0.0.1:8000").replace(/\/+$/, ""),
+      configError: null,
+    };
+  }
+
+  return {
+    baseUrl: raw.replace(/\/+$/, ""),
+    configError: raw
+      ? null
+      : "VITE_API_BASE_URL is not configured for production.",
+  };
+}
+
+const RUNTIME_API_CONFIG = resolveApiConfig(
+  (import.meta as { env?: { VITE_API_BASE_URL?: string; PROD?: boolean } }).env
+);
+export const API_BASE_URL = RUNTIME_API_CONFIG.baseUrl;
+export const API_CONFIG_ERROR = RUNTIME_API_CONFIG.configError;
 
 export class ApiClientError extends Error {
   readonly statusCode: number | null;
@@ -36,6 +122,55 @@ export class ApiClientError extends Error {
 
 export interface RequestOptions {
   signal?: AbortSignal;
+  token?: string | null;
+  requireAuth?: boolean;
+}
+
+export type ApiTokenProvider = () => Promise<string | null>;
+
+let registeredTokenProvider: ApiTokenProvider | null = null;
+
+export function setApiTokenProvider(provider: ApiTokenProvider | null): void {
+  registeredTokenProvider = provider;
+}
+
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiClientError && err.statusCode === 401;
+}
+
+async function resolveAuthHeaders(options?: RequestOptions): Promise<Record<string, string>> {
+  if (options?.requireAuth === false) {
+    return {};
+  }
+
+  if (typeof options?.token === "string" && options.token.trim()) {
+    return { Authorization: `Bearer ${options.token.trim()}` };
+  }
+
+  if (!registeredTokenProvider) {
+    throw new ApiClientError("Authentication required. Please sign in to continue.", 401);
+  }
+
+  try {
+    const token = await acquireSessionToken(registeredTokenProvider);
+    return { Authorization: `Bearer ${token}` };
+  } catch (err) {
+    if (err instanceof AuthSessionError) {
+      throw new ApiClientError(err.message, err.statusCode);
+    }
+    throw new ApiClientError("Unable to verify authentication session. Please sign in again.", 401);
+  }
+}
+
+function formatHttpErrorMessage(response: Response, parsedBody: unknown): string {
+  const baseMessage = extractErrorMessage(parsedBody, response.status);
+  if (response.status === 429) {
+    const retryAfter = response.headers.get("Retry-After")?.trim();
+    if (retryAfter && !baseMessage.toLowerCase().includes("retry")) {
+      return `${baseMessage} Retry after ${retryAfter}s.`;
+    }
+  }
+  return baseMessage;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -101,13 +236,22 @@ async function parseJsonSafe(response: Response): Promise<unknown> {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  options?: RequestOptions
+): Promise<T> {
+  if (API_CONFIG_ERROR) {
+    throw new ApiClientError(API_CONFIG_ERROR);
+  }
+  const authHeaders = await resolveAuthHeaders(options);
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
       headers: {
         "Content-Type": "application/json",
+        ...authHeaders,
         ...(init?.headers ?? {}),
       },
     });
@@ -123,7 +267,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const parsedBody = await parseJsonSafe(response);
 
   if (!response.ok) {
-    throw new ApiClientError(extractErrorMessage(parsedBody, response.status), response.status);
+    throw new ApiClientError(formatHttpErrorMessage(response, parsedBody), response.status);
   }
 
   if (parsedBody === null) {
@@ -134,40 +278,52 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function checkHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/health", { method: "GET" });
+  return requestJson<HealthResponse>("/health", { method: "GET" }, { requireAuth: false });
 }
 
 export function runResearch(
   payload: ResearchRequestPayload,
   options?: RequestOptions
 ): Promise<ResearchResponse> {
-  return requestJson<ResearchResponse>("/research", {
-    method: "POST",
-    body: JSON.stringify(payload),
-    signal: options?.signal,
-  });
+  return requestJson<ResearchResponse>(
+    "/research",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    },
+    options
+  );
 }
 
 export function runPlan(
   payload: PlanRequestPayload,
   options?: RequestOptions
 ): Promise<PlanResponse> {
-  return requestJson<PlanResponse>("/plan", {
-    method: "POST",
-    body: JSON.stringify(payload),
-    signal: options?.signal,
-  });
+  return requestJson<PlanResponse>(
+    "/plan",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    },
+    options
+  );
 }
 
 export function runWorkflow(
   payload: WorkflowRequestPayload,
   options?: RequestOptions
 ): Promise<WorkflowResponse> {
-  return requestJson<WorkflowResponse>("/workflow", {
-    method: "POST",
-    body: JSON.stringify(payload),
-    signal: options?.signal,
-  });
+  return requestJson<WorkflowResponse>(
+    "/workflow",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    },
+    options
+  );
 }
 
 export function parseSseDataBlock(block: string): WorkflowStreamEvent | null {
@@ -206,6 +362,10 @@ export async function runWorkflowStream(
   onEvent?: (event: WorkflowStreamEvent) => void,
   options?: RequestOptions
 ): Promise<WorkflowResponse> {
+  if (API_CONFIG_ERROR) {
+    throw new ApiClientError(API_CONFIG_ERROR);
+  }
+  const authHeaders = await resolveAuthHeaders(options);
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}/workflow/stream`, {
@@ -213,6 +373,7 @@ export async function runWorkflowStream(
       headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
+        ...authHeaders,
       },
       body: JSON.stringify(payload),
       signal: options?.signal,
@@ -233,7 +394,7 @@ export async function runWorkflowStream(
     if (shouldFallbackFromStreamError(response.status, parsed)) {
       return runWorkflow(payload, options);
     }
-    throw new ApiClientError(extractErrorMessage(parsed, response.status), response.status);
+    throw new ApiClientError(formatHttpErrorMessage(response, parsed), response.status);
   }
 
   if (!response.body) {
@@ -302,50 +463,86 @@ export async function runWorkflowStream(
   return finalResult;
 }
 
-export function listHistory(limit = 30, offset = 0): Promise<ResearchHistoryListResponse> {
-  return requestJson<ResearchHistoryListResponse>(`/history?limit=${limit}&offset=${offset}`, {
-    method: "GET",
-  });
+export function listHistory(
+  limit = 30,
+  offset = 0,
+  options?: RequestOptions
+): Promise<ResearchHistoryListResponse> {
+  return requestJson<ResearchHistoryListResponse>(
+    `/history?limit=${limit}&offset=${offset}`,
+    { method: "GET", signal: options?.signal },
+    options
+  );
 }
 
-export function getHistoryItem(researchId: string): Promise<ResearchHistoryItem> {
-  return requestJson<ResearchHistoryItem>(`/history/${encodeURIComponent(researchId)}`, {
-    method: "GET",
-  });
+export function getHistoryItem(
+  researchId: string,
+  options?: RequestOptions
+): Promise<ResearchHistoryItem> {
+  return requestJson<ResearchHistoryItem>(
+    `/history/${encodeURIComponent(researchId)}`,
+    { method: "GET", signal: options?.signal },
+    options
+  );
 }
 
-export function deleteHistoryItem(researchId: string): Promise<DeleteHistoryResponse> {
-  return requestJson<DeleteHistoryResponse>(`/history/${encodeURIComponent(researchId)}`, {
-    method: "DELETE",
-  });
+export function deleteHistoryItem(
+  researchId: string,
+  options?: RequestOptions
+): Promise<DeleteHistoryResponse> {
+  return requestJson<DeleteHistoryResponse>(
+    `/history/${encodeURIComponent(researchId)}`,
+    { method: "DELETE", signal: options?.signal },
+    options
+  );
 }
 
-export function listConversations(limit = 30, offset = 0): Promise<ConversationListResponse> {
-  return requestJson<ConversationListResponse>(`/conversations?limit=${limit}&offset=${offset}`, {
-    method: "GET",
-  });
+export function listConversations(
+  limit = 30,
+  offset = 0,
+  options?: RequestOptions
+): Promise<ConversationListResponse> {
+  return requestJson<ConversationListResponse>(
+    `/conversations?limit=${limit}&offset=${offset}`,
+    { method: "GET", signal: options?.signal },
+    options
+  );
 }
 
-export function createConversation(title: string): Promise<ConversationSummary> {
-  return requestJson<ConversationSummary>("/conversations", {
-    method: "POST",
-    body: JSON.stringify({ title }),
-  });
+export function createConversation(
+  title: string,
+  options?: RequestOptions
+): Promise<ConversationSummary> {
+  return requestJson<ConversationSummary>(
+    "/conversations",
+    {
+      method: "POST",
+      body: JSON.stringify({ title }),
+      signal: options?.signal,
+    },
+    options
+  );
 }
 
-export function getConversationDetail(conversationId: string): Promise<ConversationDetailResponse> {
+export function getConversationDetail(
+  conversationId: string,
+  options?: RequestOptions
+): Promise<ConversationDetailResponse> {
   return requestJson<ConversationDetailResponse>(
     `/conversations/${encodeURIComponent(conversationId)}`,
-    { method: "GET" }
+    { method: "GET", signal: options?.signal },
+    options
   );
 }
 
 export function getConversationMessages(
-  conversationId: string
+  conversationId: string,
+  options?: RequestOptions
 ): Promise<ConversationMessagesResponse> {
   return requestJson<ConversationMessagesResponse>(
     `/conversations/${encodeURIComponent(conversationId)}/messages`,
-    { method: "GET" }
+    { method: "GET", signal: options?.signal },
+    options
   );
 }
 
@@ -354,7 +551,8 @@ export function addConversationMessage(
   role: MessageRole,
   content: string,
   researchId: string | null = null,
-  workflow: WorkflowResponse | null = null
+  workflow: WorkflowResponse | null = null,
+  options?: RequestOptions
 ): Promise<ConversationMessage> {
   return requestJson<ConversationMessage>(
     `/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -366,13 +564,19 @@ export function addConversationMessage(
         research_id: researchId,
         ...(workflow ? { workflow } : {}),
       }),
-    }
+      signal: options?.signal,
+    },
+    options
   );
 }
 
-export function deleteConversation(conversationId: string): Promise<DeleteConversationResponse> {
+export function deleteConversation(
+  conversationId: string,
+  options?: RequestOptions
+): Promise<DeleteConversationResponse> {
   return requestJson<DeleteConversationResponse>(
     `/conversations/${encodeURIComponent(conversationId)}`,
-    { method: "DELETE" }
+    { method: "DELETE", signal: options?.signal },
+    options
   );
 }

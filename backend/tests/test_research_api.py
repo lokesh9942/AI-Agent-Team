@@ -6,13 +6,17 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -32,7 +36,9 @@ from app.agents import (  # noqa: E402
     SearchTimeoutError,
     WebSearchError,
 )
+from app.api.dependencies import enforce_ai_rate_limit, get_current_user  # noqa: E402
 from app.api.research import ResearchRequest, get_research_agent, run_research  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.db import reset_database_cache  # noqa: E402
 from app.main import app  # noqa: E402
@@ -113,14 +119,53 @@ class TestResearchAPIEndpoints(unittest.TestCase):
     base_url: str
     proc: subprocess.Popen[bytes]
     opener: urllib.request.OpenerDirector
+    jwks_server: ThreadingHTTPServer
+    jwks_thread: threading.Thread
+    tmpdir: tempfile.TemporaryDirectory[str]
+    auth_token: str
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+        public_jwk["kid"] = "research-test-key"
+        public_jwk["use"] = "sig"
+        public_jwk["alg"] = "RS256"
+        jwks_payload = json.dumps({"keys": [public_jwk]}).encode("utf-8")
+
+        class _JWKSHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(jwks_payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+                del format, args
+
+        cls.jwks_server = ThreadingHTTPServer(("127.0.0.1", 0), _JWKSHandler)
+        cls.jwks_thread = threading.Thread(target=cls.jwks_server.serve_forever, daemon=True)
+        cls.jwks_thread.start()
+        issuer = f"http://127.0.0.1:{cls.jwks_server.server_port}"
+        now = int(time.time())
+        cls.auth_token = jwt.encode(
+            {"sub": "user_research_http", "iss": issuer, "iat": now, "exp": now + 300},
+            private_key,
+            algorithm="RS256",
+            headers={"kid": "research-test-key"},
+        )
+
         cls.port = _get_free_port()
         cls.base_url = f"http://127.0.0.1:{cls.port}"
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         clean_env = os.environ.copy()
+        clean_env["APP_ENV"] = "development"
+        clean_env["RATE_LIMIT_ALLOW_DEV_PASSTHROUGH"] = "true"
+        clean_env["CLERK_ISSUER"] = issuer
+        clean_env["CLERK_JWKS_URL"] = f"{issuer}/.well-known/jwks.json"
+        clean_env["DATABASE_URL"] = f"sqlite:///{(Path(cls.tmpdir.name) / 'research_sub.db').as_posix()}"
         clean_env["GEMINI_API_KEY"] = ""
         clean_env["TAVILY_API_KEY"] = ""
 
@@ -163,13 +208,27 @@ class TestResearchAPIEndpoints(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
                 cls.proc.wait(timeout=5)
+        if getattr(cls, "jwks_server", None):
+            cls.jwks_server.shutdown()
+            cls.jwks_server.server_close()
+        if getattr(cls, "tmpdir", None):
+            cls.tmpdir.cleanup()
 
-    def _post_json(self, path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+    def _post_json(
+        self,
+        path: str,
+        payload: dict[str, object],
+        *,
+        authenticated: bool = True,
+    ) -> tuple[int, dict[str, object]]:
         data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if authenticated:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
         req = urllib.request.Request(
             f"{self.base_url}{path}",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -216,8 +275,19 @@ class TestResearchAPIEndpoints(unittest.TestCase):
 
     def test_research_route_returns_structured_report_with_mocked_provider(self) -> None:
         mocked_agent = ResearchAgent(provider=_MockResearchProvider())
+        test_user = AuthenticatedUser(user_id="user_research_unit")
+        allow_rate = RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
         response = run_research(
             ResearchRequest(question="What are neural networks?"),
+            current_user=test_user,
+            _rate_limit=allow_rate,
             agent=mocked_agent,
         )
         self.assertEqual(response.title, "Overview of Neural Networks")
@@ -228,19 +298,43 @@ class TestResearchAPIEndpoints(unittest.TestCase):
         self.assertEqual(response.model, "gemini-4-hydrogen")
 
     def test_research_route_maps_model_unavailable_to_503_and_generation_error_to_502(self) -> None:
+        test_user = AuthenticatedUser(user_id="user_research_unit")
+        allow_rate = RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
         unavailable_agent = ResearchAgent(provider=_UnavailableModelProvider())
         with self.assertRaises(HTTPException) as ctx_503:
-            run_research(ResearchRequest(question="Explain TCP/IP"), agent=unavailable_agent)
+            run_research(
+                ResearchRequest(question="Explain TCP/IP"),
+                current_user=test_user,
+                _rate_limit=allow_rate,
+                agent=unavailable_agent,
+            )
         self.assertEqual(ctx_503.exception.status_code, 503)
 
         failing_agent = ResearchAgent(provider=_FailingResearchProvider())
         with self.assertRaises(HTTPException) as ctx_502:
-            run_research(ResearchRequest(question="Explain TCP/IP"), agent=failing_agent)
+            run_research(
+                ResearchRequest(question="Explain TCP/IP"),
+                current_user=test_user,
+                _rate_limit=allow_rate,
+                agent=failing_agent,
+            )
         self.assertEqual(ctx_502.exception.status_code, 502)
 
         rate_agent = ResearchAgent(provider=_RateLimitedProvider())
         with self.assertRaises(HTTPException) as ctx_429:
-            run_research(ResearchRequest(question="Explain TCP/IP"), agent=rate_agent)
+            run_research(
+                ResearchRequest(question="Explain TCP/IP"),
+                current_user=test_user,
+                _rate_limit=allow_rate,
+                agent=rate_agent,
+            )
         self.assertEqual(ctx_429.exception.status_code, 429)
         self.assertIn("quota", str(ctx_429.exception.detail).lower())
 
@@ -252,6 +346,17 @@ class TestResearchAPIEndpoints(unittest.TestCase):
         try:
             with patch.dict(os.environ, {"DATABASE_URL": db_url}):
                 reset_database_cache()
+                app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+                    user_id="user_research_http"
+                )
+                app.dependency_overrides[enforce_ai_rate_limit] = lambda: RateLimitDecision(
+                    allowed=True,
+                    limit=10,
+                    remaining=9,
+                    reset_timestamp=9999999999.0,
+                    retry_after_seconds=0,
+                    bypassed_in_dev=True,
+                )
                 with TestClient(app) as client:
                     # Validation checks: out-of-range max_search_results -> 422, missing question -> 422
                     self.assertEqual(

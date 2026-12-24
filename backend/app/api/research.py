@@ -18,10 +18,13 @@ from app.agents import (
     WebSearchError,
 )
 from app.api.dependencies import (
+    enforce_ai_rate_limit,
+    get_current_user,
     get_history_repository,
     map_db_exception,
     resolve_optional_repository,
 )
+from app.core import AuthenticatedUser, RateLimitDecision
 from app.db import HistoryRepository
 
 router = APIRouter(tags=["Research"])
@@ -160,24 +163,31 @@ def build_research_response(
     summary="Generate a structured research report with the Research Agent",
     responses={
         400: {"description": "Question, context, conversation_id, or search parameter is invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Specified conversation_id was not found."},
-        429: {"description": "Gemini API rate limit or daily quota exceeded."},
+        429: {"description": "Gemini quota or application rate limit exceeded."},
         500: {"description": "Saving the generated report or messages to the database failed."},
         502: {"description": "Web search API or Gemini report generation failed."},
-        503: {"description": "Required API credentials are missing or the configured Gemini model is unavailable."},
+        503: {"description": "Required credentials, rate limiter, or Gemini model unavailable."},
         504: {"description": "Web search request timed out."},
     },
 )
 def run_research(
     payload: ResearchRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    _rate_limit: RateLimitDecision = Depends(enforce_ai_rate_limit),
     agent: ResearchAgent = Depends(get_research_agent),
     repo: HistoryRepository | None = Depends(get_history_repository),
 ) -> ResearchResponse:
     """Run the Research Agent on a question, optionally save to DB, and return a structured report."""
+    del _rate_limit
     active_repo = resolve_optional_repository(repo)
     if active_repo is not None and payload.conversation_id is not None:
         try:
-            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+            active_repo.get_conversation(  # type: ignore[union-attr]
+                payload.conversation_id,
+                owner_user_id=current_user.user_id,
+            )
         except Exception as exc:
             map_db_exception(exc)
 
@@ -225,6 +235,7 @@ def run_research(
     if active_repo is not None and (payload.save_to_history or payload.conversation_id is not None):
         try:
             saved_id, _created, saved_conv_id = active_repo.persist_interaction(  # type: ignore[union-attr]
+                owner_user_id=current_user.user_id,
                 report=report,
                 save_report=payload.save_to_history,
                 conversation_id=payload.conversation_id,

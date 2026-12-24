@@ -2,8 +2,8 @@
 
 A multi-agent AI application where specialized AI agents collaborate to research topics, write structured study materials, review content, and answer questions.
 
-> **Current Stage: Day 12 — Dashboard & Real-Time AI Agent Progress UI**
-> Extended the React + TypeScript frontend (`frontend/`) and FastAPI workflow router (`backend/app/api/workflow.py`) with a data-accurate **Overview Dashboard**, visual **Workflow Pipeline** (`Team Manager → Research → Writer → Reviewer`), **4-Agent Status Cards** (`Waiting`, `Running`, `Completed`, `Skipped`, `Failed`), interactive `POST /plan` team-plan previews, workflow scope controls (`auto`, `research_only`, `research_and_writing`, `research_writing_review`, `full_multi_agent`), and real Server-Sent Events progress streaming (`POST /workflow/stream`) without simulated timers.
+> **Current Stage: Day 14 (Step 3) — Clerk Authentication, Per-User Ownership & Upstash Rate Limiting**
+> Added Clerk React authentication (`@clerk/react`), FastAPI JWKS/JWT verification (`PyJWT`), strict per-user SQLite ownership (`owner_user_id` + non-destructive schema migration preserving legacy unowned rows), Upstash Redis distributed rate limiting (`10/min` & `100/day` per user plus IP burst limits, fail-closed `503` in production), Docker packaging (`backend/Dockerfile`, `.dockerignore`), and Vercel SPA/URL guards.
 
 ## Planned Tech Stack
 
@@ -487,6 +487,42 @@ GET /conversations/{conversation_id}/messages
 1. Start the FastAPI backend (`.\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload`) and the React frontend (`npm.cmd --prefix frontend run dev`).
 2. Open `http://127.0.0.1:5173` in your browser to view/capture the **Overview Dashboard** (application status, real metrics, workflow modes, recent sessions).
 3. Select **Full Team Workflow**, enter a question, and capture **Preview Team Plan** (`POST /plan` works without API keys) or a workflow execution run in **Research Studio** showing the 4-stage pipeline and Agent Status Cards.
+
+## Production Deployment Foundation (Day 14)
+
+The repository is prepared for a split **Vercel (Frontend)** + **Render Docker Web Service (Backend)** architecture, without deploying or provisioning paid resources yet.
+
+### Backend Docker Packaging
+
+- **Dockerfile ([backend/Dockerfile](backend/Dockerfile)):** Uses `python:3.12-slim`, installs pinned dependencies from `backend/requirements.txt`, copies only `backend/app`, creates writable `/app` and `/var/data` directories, switches to a non-root user (`appuser`), reads `PORT` (default `8000`), binds Uvicorn to `0.0.0.0`, omits `--reload`, and runs `--workers 1` to avoid concurrent SQLite write locking.
+- **Build context & `.dockerignore` ([.dockerignore](.dockerignore)):** Build from the **repository root** so `.dockerignore` excludes `.env*` (keeping `.env.example`), `.venv/`, `node_modules/`, `dist/`, `frontend/`, `backend/tests/`, `.git/`, and `*.db`/`*.sqlite*` files:
+  ```powershell
+  docker build -f backend/Dockerfile -t ai-agent-team-backend .
+  ```
+
+### Render Backend & SQLite Persistence Notes (Why `render.yaml` Is Withheld)
+
+A declarative `render.yaml` blueprint is **intentionally not included yet** because Render's plans impose a conflict with the current SQLite-only `requirements.txt` and no-paid-plan rules:
+1. **Free plan limitation:** Render's `free` plan only provides an **ephemeral filesystem** (wiping local SQLite databases on redeploys or after ~15 minutes of idle sleep) and does **not** support Render Persistent Disks (`disk:` requires a paid tier such as Starter or above).
+2. **Omitting `plan` in `render.yaml` defaults to a paid plan**, and using `plan: free` without a disk would silently revert to ephemeral SQLite data loss.
+3. **Production choices before Render deploy:**
+   - **Option A — Paid Render Plan + Persistent Disk:** Attach a Persistent Disk at `/var/data` (set `DATABASE_URL=sqlite:////var/data/ai_agent_team.db`, `--workers 1`). Note that Render mounts Docker Persistent Disks as `root` by default, so non-root containers using a mounted disk will also need a small privilege-drop entrypoint (e.g., `gosu` chowning `/var/data`) or matching mount permissions.
+   - **Option B — External PostgreSQL (Free or Managed):** Switch `DATABASE_URL` to a managed Postgres instance (`postgresql+psycopg://...`) after adding a Postgres driver (such as `psycopg[binary]`) to `backend/requirements.txt` and running migration tests.
+4. **Required Render Environment Variables:** `APP_ENV=production`, `GEMINI_API_KEY`, `TAVILY_API_KEY`, `CLERK_ISSUER`, optional `CLERK_JWKS_URL` / `CLERK_AUDIENCE` / `CLERK_AUTHORIZED_PARTIES`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `DATABASE_URL`, `CORS_ORIGINS=https://<your-vercel-domain>` (never commit real keys or wildcard `*`). Health check path: `/health`.
+
+### Vercel Frontend Setup
+
+- **Root Directory:** Configure Vercel Root Directory as `frontend` (Framework Preset: Vite, Output Directory: `dist`).
+- **SPA Routing:** [frontend/vercel.json](frontend/vercel.json) rewrites routes cleanly to `/index.html`.
+- **Build-Time Environment Variables:** Set `VITE_API_BASE_URL=https://<your-render-backend>` and `VITE_CLERK_PUBLISHABLE_KEY=pk_...` in Vercel **Environment Variables** before building and redeploy on changes.
+- **Safety Checks:** [frontend/vite.config.ts](frontend/vite.config.ts) aborts builds if `VITE_API_BASE_URL` uses `localhost`/`127.0.0.1` in production or if `VITE_CLERK_PUBLISHABLE_KEY` contains a `sk_*` secret key; [frontend/src/services/api.ts](frontend/src/services/api.ts) disables localhost fallback when `PROD` is true.
+
+### Authentication, Per-User Ownership & Distributed Rate Limiting (Day 14 Step 3)
+
+- **Frontend Auth (`frontend/src/main.tsx`, `src/components/AuthGate.tsx`, `src/utils/authState.ts`):** Wraps the app in Clerk's `<ClerkProvider>`, guards workspace access with `<Show when="signed-in">`, exposes `<SignIn />`, `<SignUp />`, `<UserButton />`, and explicit Sign Out, and attaches fresh short-lived Bearer JWTs via `useAuth().getToken()` to every authenticated REST and SSE (`/workflow/stream`) `fetch()` request. Displays a safe config error if `VITE_CLERK_PUBLISHABLE_KEY` is missing or invalid (`sk_*`), and handles expired/offline sessions cleanly.
+- **Backend JWT Verification (`backend/app/core/auth.py`, `backend/app/api/dependencies.py`):** Verifies Clerk RS256/PS256 signatures against Clerk's cached JWKS endpoint (`PyJWKClient`), checking `exp`, `nbf`, `iss`, optional `aud`/`azp`, and non-empty `sub`. Keeps `GET /` and `GET /health` public while protecting `/plan`, `/research`, `/workflow`, `/workflow/stream`, `/history*`, and `/conversations*` (including nested `/messages`).
+- **Per-User SQLite Ownership & Safe Migration (`backend/app/db/`):** `conversations` and `research_history` carry indexed `owner_user_id` derived solely from the verified JWT `sub` (foreign records return `HTTP 404`; report deduplication uses composite `UNIQUE(owner_user_id, content_hash)`). Automatic startup migration preserves any pre-existing Day 10–13 rows intact with `owner_user_id = NULL` (inaccessible via API) and maintains SQLite foreign keys (`PRAGMA foreign_keys=ON`).
+- **Upstash Redis Rate Limiting (`backend/app/core/rate_limit.py`):** Applies `10/min` and `100/day` per user plus an IP burst limit (`20/60s` default) on `/research`, `/workflow`, and `/workflow/stream` before running agents, returning `HTTP 429` with `Retry-After`. Production (`APP_ENV=production`) fails closed with `HTTP 503` if Upstash Redis is missing or unreachable; local pass-through (`RATE_LIMIT_ALLOW_DEV_PASSTHROUGH=true`) is permitted **only** when `APP_ENV=development` locally.
 
 ## Running Tests
 

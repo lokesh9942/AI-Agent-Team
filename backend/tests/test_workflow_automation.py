@@ -27,8 +27,10 @@ from app.agents import (  # noqa: E402
     WriterAgent,
     WritingStyle,
 )
+from app.api.dependencies import enforce_ai_rate_limit, get_current_user  # noqa: E402
 from app.api.plan import PlanRequest, create_agent_plan  # noqa: E402
 from app.api.workflow import WorkflowRequest, run_multi_agent_workflow  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 
 
@@ -372,7 +374,20 @@ class TestDay7WorkflowAutomation(unittest.TestCase):
 
     def test_api_handlers_expose_task_classification_and_dynamic_workflows(self) -> None:
         manager = TeamManagerAgent()
-        plan_resp = create_agent_plan(PlanRequest(question="Find facts about Mars"), manager=manager)
+        test_user = AuthenticatedUser(user_id="user_auto_test")
+        allow_rate = RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
+        plan_resp = create_agent_plan(
+            PlanRequest(question="Find facts about Mars"),
+            manager=manager,
+            current_user=test_user,
+        )
         self.assertEqual(plan_resp.task_type, TaskType.FACT_LOOKUP)
         self.assertEqual(plan_resp.workflow_type, WorkflowType.RESEARCH_ONLY)
         self.assertEqual(plan_resp.selected_agents, [AgentRole.RESEARCH])
@@ -380,6 +395,7 @@ class TestDay7WorkflowAutomation(unittest.TestCase):
         override_resp = create_agent_plan(
             PlanRequest(question="Explain Mars", workflow_type=WorkflowType.RESEARCH_AND_WRITING),
             manager=manager,
+            current_user=test_user,
         )
         self.assertEqual(override_resp.workflow_type, WorkflowType.RESEARCH_AND_WRITING)
         self.assertEqual(override_resp.selected_agents, [AgentRole.RESEARCH, AgentRole.WRITER])
@@ -393,6 +409,8 @@ class TestDay7WorkflowAutomation(unittest.TestCase):
         )
         wf_resp = run_multi_agent_workflow(
             WorkflowRequest(question="Find facts about Python generators"),
+            current_user=test_user,
+            _rate_limit=allow_rate,
             orchestrator=orchestrator,
         )
         self.assertEqual(wf_resp.workflow_type, WorkflowType.RESEARCH_ONLY)

@@ -14,8 +14,9 @@ from app.agents.models import (
     ResearchSection,
     ResearchSource,
 )
-from app.api.dependencies import get_history_repository, map_db_exception
+from app.api.dependencies import get_current_user, get_history_repository, map_db_exception
 from app.api.research import ResearchSectionResponse, ResearchSourceResponse
+from app.core import AuthenticatedUser
 from app.db import (
     MAX_RESEARCH_TITLE_LENGTH,
     HistoryRepository,
@@ -204,12 +205,15 @@ def build_history_item_response(row: ResearchHistoryORM) -> ResearchHistoryItemR
     responses={
         200: {"description": "Identical research report already exists; returned existing record."},
         400: {"description": "Report payload failed validation."},
+        401: {"description": "Missing or invalid authentication token."},
         500: {"description": "Database persistence failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def save_history_record(
     payload: SaveResearchHistoryRequest,
     response: Response,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> SaveResearchHistoryResponse:
     """Persist a structured research report while avoiding duplicate identical records."""
@@ -240,7 +244,7 @@ def save_history_record(
     )
 
     try:
-        record, created = repo.save_research_report(report)
+        record, created = repo.save_research_report(report, owner_user_id=current_user.user_id)
     except Exception as exc:
         map_db_exception(exc)
 
@@ -261,17 +265,24 @@ def save_history_record(
     summary="List saved research history with pagination",
     responses={
         400: {"description": "Pagination parameters are invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         500: {"description": "Database query failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def list_history_records(
     limit: int = Query(default=20, ge=1, le=100, description="Maximum records per page (1-100)."),
     offset: int = Query(default=0, ge=0, description="Number of records to skip."),
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ResearchHistoryListResponse:
     """Return paginated saved research reports ordered newest-first."""
     try:
-        rows, total = repo.list_research_history(limit=limit, offset=offset)
+        rows, total = repo.list_research_history(
+            owner_user_id=current_user.user_id,
+            limit=limit,
+            offset=offset,
+        )
     except Exception as exc:
         map_db_exception(exc)
 
@@ -290,17 +301,20 @@ def list_history_records(
     summary="Retrieve one complete saved research report by ID",
     responses={
         400: {"description": "Invalid research ID format."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Research record not found."},
         500: {"description": "Database query failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def get_history_record(
     research_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ResearchHistoryItemResponse:
     """Fetch a single saved research report by its unique UUID."""
     try:
-        row = repo.get_research_by_id(research_id)
+        row = repo.get_research_by_id(research_id, owner_user_id=current_user.user_id)
     except Exception as exc:
         map_db_exception(exc)
     return build_history_item_response(row)
@@ -312,17 +326,20 @@ def get_history_record(
     summary="Delete a saved research history record by ID",
     responses={
         400: {"description": "Invalid research ID format."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Research record not found."},
         500: {"description": "Database deletion failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def delete_history_record(
     research_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> DeleteHistoryResponse:
     """Delete one saved research report from the database."""
     try:
-        deleted_id = repo.delete_research_by_id(research_id)
+        deleted_id = repo.delete_research_by_id(research_id, owner_user_id=current_user.user_id)
     except Exception as exc:
         map_db_exception(exc)
 

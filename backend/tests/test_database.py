@@ -22,9 +22,14 @@ from app.agents import (  # noqa: E402
     ResearchSource,
     WorkflowType,
 )
-from app.api.dependencies import get_history_repository  # noqa: E402
+from app.api.dependencies import (  # noqa: E402
+    enforce_ai_rate_limit,
+    get_current_user,
+    get_history_repository,
+)
 from app.api.research import get_research_agent  # noqa: E402
 from app.api.workflow import get_orchestrator  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.db import (  # noqa: E402
     DatabaseError,
     HistoryRepository,
@@ -130,19 +135,19 @@ class _FakeSearchProvider:
 class _BrokenRepository:
     """Simulates a database outage without exposing internal secrets."""
 
-    def get_conversation(self, conversation_id: str) -> None:
+    def get_conversation(self, conversation_id: str, **_kwargs) -> None:  # type: ignore[no-untyped-def]
         del conversation_id
         raise DatabaseError("Database connection unavailable.")
 
-    def save_research_report(self, report: ResearchReport) -> None:
+    def save_research_report(self, report: ResearchReport, **_kwargs) -> None:  # type: ignore[no-untyped-def]
         del report
         raise DatabaseError("Failed to save research history record.")
 
-    def list_research_history(self, *, limit: int = 20, offset: int = 0) -> None:
+    def list_research_history(self, *, limit: int = 20, offset: int = 0, **_kwargs) -> None:  # type: ignore[no-untyped-def]
         del limit, offset
         raise DatabaseError("Failed to load research history.")
 
-    def create_conversation(self, title: str) -> None:
+    def create_conversation(self, title: str, **_kwargs) -> None:  # type: ignore[no-untyped-def]
         del title
         raise DatabaseError("Failed to create conversation.")
 
@@ -160,6 +165,17 @@ class TestDatabaseAndHistoryAPI(unittest.TestCase):
         self._env_patch = patch.dict(os.environ, {"DATABASE_URL": self.db_url})
         self._env_patch.start()
         reset_database_cache()
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id="user_db_test"
+        )
+        app.dependency_overrides[enforce_ai_rate_limit] = lambda: RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
 
     def tearDown(self) -> None:
         app.dependency_overrides.clear()

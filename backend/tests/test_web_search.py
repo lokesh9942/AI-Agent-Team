@@ -28,8 +28,10 @@ from app.agents import (  # noqa: E402
     WebSearchError,
     WorkflowType,
 )
+from app.api.dependencies import enforce_ai_rate_limit, get_current_user  # noqa: E402
 from app.api.research import get_research_agent  # noqa: E402
 from app.api.workflow import get_orchestrator  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.db import reset_database_cache  # noqa: E402
 from app.main import app  # noqa: E402
@@ -523,6 +525,17 @@ class TestWebSearchAPIEndpoints(unittest.TestCase):
         self._env_patch = patch.dict(os.environ, {"DATABASE_URL": f"sqlite:///{db_path.as_posix()}"})
         self._env_patch.start()
         reset_database_cache()
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id="user_web_search_test"
+        )
+        app.dependency_overrides[enforce_ai_rate_limit] = lambda: RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
         self.client = TestClient(app)
 
     def tearDown(self) -> None:

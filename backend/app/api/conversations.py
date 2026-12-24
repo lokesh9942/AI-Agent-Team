@@ -7,8 +7,9 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, Field
 
-from app.api.dependencies import get_history_repository, map_db_exception
+from app.api.dependencies import get_current_user, get_history_repository, map_db_exception
 from app.api.workflow import WorkflowResponse
+from app.core import AuthenticatedUser
 from app.db import (
     ConversationMessageORM,
     HistoryRepository,
@@ -141,16 +142,19 @@ def _build_message_response(msg: ConversationMessageORM) -> MessageResponse:
     summary="Create a new conversation",
     responses={
         400: {"description": "Conversation title is blank or exceeds maximum length."},
+        401: {"description": "Missing or invalid authentication token."},
         500: {"description": "Database persistence failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def create_conversation(
     payload: CreateConversationRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ConversationSummaryResponse:
     """Create a new study or research conversation."""
     try:
-        conv = repo.create_conversation(payload.title)
+        conv = repo.create_conversation(payload.title, owner_user_id=current_user.user_id)
     except Exception as exc:
         map_db_exception(exc)
 
@@ -169,17 +173,24 @@ def create_conversation(
     summary="List previous conversations",
     responses={
         400: {"description": "Pagination parameters are invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         500: {"description": "Database query failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def list_conversations(
     limit: int = Query(default=20, ge=1, le=100, description="Maximum conversations per page."),
     offset: int = Query(default=0, ge=0, description="Number of conversations to skip."),
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ConversationListResponse:
     """Return stored conversations ordered by most recently updated."""
     try:
-        rows, total = repo.list_conversations(limit=limit, offset=offset)
+        rows, total = repo.list_conversations(
+            owner_user_id=current_user.user_id,
+            limit=limit,
+            offset=offset,
+        )
     except Exception as exc:
         map_db_exception(exc)
 
@@ -207,18 +218,21 @@ def list_conversations(
     summary="Get one conversation and its chronological messages",
     responses={
         400: {"description": "Invalid conversation ID format."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Conversation not found."},
         500: {"description": "Database query failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def get_conversation_detail(
     conversation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ConversationDetailResponse:
     """Return one conversation along with all of its messages in chronological order."""
     try:
-        conv = repo.get_conversation(conversation_id)
-        msgs = repo.get_conversation_messages(conversation_id)
+        conv = repo.get_conversation(conversation_id, owner_user_id=current_user.user_id)
+        msgs = repo.get_conversation_messages(conversation_id, owner_user_id=current_user.user_id)
     except Exception as exc:
         map_db_exception(exc)
 
@@ -238,13 +252,16 @@ def get_conversation_detail(
     summary="Add a message to a conversation",
     responses={
         400: {"description": "Invalid conversation ID, role, or empty message content."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Conversation not found."},
         500: {"description": "Database persistence failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def add_conversation_message(
     conversation_id: str,
     payload: AddMessageRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> MessageResponse:
     """Append a user, assistant, or system message to an existing conversation."""
@@ -260,6 +277,7 @@ def add_conversation_message(
             conversation_id,
             payload.role,
             payload.content,
+            owner_user_id=current_user.user_id,
             research_id=payload.research_id,
             workflow_payload=workflow_payload,
         )
@@ -275,17 +293,23 @@ def add_conversation_message(
     summary="Retrieve messages for a conversation in chronological order",
     responses={
         400: {"description": "Invalid conversation ID format."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Conversation not found."},
         500: {"description": "Database query failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def list_conversation_messages(
     conversation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> ConversationMessagesResponse:
     """Return all messages in a conversation ordered chronologically."""
     try:
-        messages = repo.get_conversation_messages(conversation_id)
+        messages = repo.get_conversation_messages(
+            conversation_id,
+            owner_user_id=current_user.user_id,
+        )
     except Exception as exc:
         map_db_exception(exc)
 
@@ -302,17 +326,23 @@ def list_conversation_messages(
     summary="Delete a conversation and all of its messages",
     responses={
         400: {"description": "Invalid conversation ID format."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Conversation not found."},
         500: {"description": "Database deletion failed."},
+        503: {"description": "Authentication service is unavailable."},
     },
 )
 def delete_conversation_record(
     conversation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
     repo: HistoryRepository = Depends(get_history_repository),
 ) -> DeleteConversationResponse:
     """Delete a conversation and its chronological messages."""
     try:
-        deleted_id = repo.delete_conversation(conversation_id)
+        deleted_id = repo.delete_conversation(
+            conversation_id,
+            owner_user_id=current_user.user_id,
+        )
     except Exception as exc:
         map_db_exception(exc)
 

@@ -32,9 +32,24 @@ from app.services.web_search import is_valid_http_url
 MAX_TITLE_LENGTH = 255
 MAX_RESEARCH_TITLE_LENGTH = 500
 MAX_MESSAGE_CONTENT_LENGTH = 50000
+MAX_OWNER_USER_ID_LENGTH = 128
 
 _TIMESTAMP_LOCK = threading.Lock()
 _LAST_TIMESTAMP: datetime | None = None
+
+
+def validate_owner_user_id(raw_owner_id: Any) -> str:
+    """Validate an authenticated Clerk owner_user_id (non-empty, bounded, no control chars)."""
+    if not isinstance(raw_owner_id, str):
+        raise DatabaseValidationError("owner_user_id must be a non-empty string.")
+    cleaned = raw_owner_id.strip()
+    if not cleaned:
+        raise DatabaseValidationError("owner_user_id cannot be empty.")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise DatabaseValidationError("owner_user_id cannot contain whitespace or control characters.")
+    if len(cleaned) > MAX_OWNER_USER_ID_LENGTH:
+        raise DatabaseValidationError(f"owner_user_id cannot exceed {MAX_OWNER_USER_ID_LENGTH} characters.")
+    return cleaned
 
 
 def _monotonic_utc_now() -> datetime:
@@ -228,11 +243,13 @@ class HistoryRepository:
         self,
         report: ResearchReport,
         *,
+        owner_user_id: str,
         commit: bool = True,
     ) -> tuple[ResearchHistoryORM, bool]:
-        """Persist a ResearchReport if not already saved; returns (record, created_bool)."""
+        """Persist a ResearchReport owned by owner_user_id with per-user deduplication."""
         if not isinstance(report, ResearchReport):
             raise DatabaseValidationError("report must be a ResearchReport instance.")
+        owner_id = validate_owner_user_id(owner_user_id)
 
         question = validate_non_empty_text(
             report.question,
@@ -298,13 +315,17 @@ class HistoryRepository:
 
         try:
             existing = self.session.execute(
-                select(ResearchHistoryORM).where(ResearchHistoryORM.content_hash == content_hash)
+                select(ResearchHistoryORM).where(
+                    ResearchHistoryORM.owner_user_id == owner_id,
+                    ResearchHistoryORM.content_hash == content_hash,
+                )
             ).scalar_one_or_none()
             if existing is not None:
                 return existing, False
 
             record = ResearchHistoryORM(
                 id=str(uuid.uuid4()),
+                owner_user_id=owner_id,
                 content_hash=content_hash,
                 question=question,
                 title=title,
@@ -331,7 +352,10 @@ class HistoryRepository:
             self._safe_rollback()
             try:
                 existing_after = self.session.execute(
-                    select(ResearchHistoryORM).where(ResearchHistoryORM.content_hash == content_hash)
+                    select(ResearchHistoryORM).where(
+                        ResearchHistoryORM.owner_user_id == owner_id,
+                        ResearchHistoryORM.content_hash == content_hash,
+                    )
                 ).scalar_one_or_none()
                 if existing_after is not None:
                     return existing_after, False
@@ -345,10 +369,12 @@ class HistoryRepository:
     def list_research_history(
         self,
         *,
+        owner_user_id: str,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[ResearchHistoryORM], int]:
-        """Return paginated research history ordered newest-first plus total count."""
+        """Return paginated research history owned by owner_user_id ordered newest-first."""
+        owner_id = validate_owner_user_id(owner_user_id)
         if isinstance(limit, bool) or not (1 <= limit <= 100):
             raise DatabaseValidationError("limit must be between 1 and 100.")
         if isinstance(offset, bool) or offset < 0:
@@ -357,12 +383,15 @@ class HistoryRepository:
         try:
             total = int(
                 self.session.execute(
-                    select(func.count()).select_from(ResearchHistoryORM)
+                    select(func.count())
+                    .select_from(ResearchHistoryORM)
+                    .where(ResearchHistoryORM.owner_user_id == owner_id)
                 ).scalar_one()
             )
             rows = list(
                 self.session.execute(
                     select(ResearchHistoryORM)
+                    .where(ResearchHistoryORM.owner_user_id == owner_id)
                     .order_by(ResearchHistoryORM.created_at.desc(), ResearchHistoryORM.id.desc())
                     .offset(offset)
                     .limit(limit)
@@ -374,22 +403,45 @@ class HistoryRepository:
         except SQLAlchemyError as exc:
             raise DatabaseError("Failed to load research history.") from exc
 
-    def get_research_by_id(self, research_id: str) -> ResearchHistoryORM:
-        """Fetch one saved research report by UUID."""
+    def get_research_by_id(
+        self,
+        research_id: str,
+        *,
+        owner_user_id: str,
+    ) -> ResearchHistoryORM:
+        """Fetch one saved research report owned by owner_user_id."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_id = validate_uuid_str(research_id, field_name="research_id")
         try:
-            record = self.session.get(ResearchHistoryORM, normalized_id)
+            record = self.session.execute(
+                select(ResearchHistoryORM).where(
+                    ResearchHistoryORM.id == normalized_id,
+                    ResearchHistoryORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
         except SQLAlchemyError as exc:
             raise DatabaseError("Failed to retrieve the requested research record.") from exc
         if record is None:
             raise RecordNotFoundError(f"Research record '{normalized_id}' was not found.")
         return record
 
-    def delete_research_by_id(self, research_id: str, *, commit: bool = True) -> str:
-        """Delete one saved research report by UUID."""
+    def delete_research_by_id(
+        self,
+        research_id: str,
+        *,
+        owner_user_id: str,
+        commit: bool = True,
+    ) -> str:
+        """Delete one saved research report owned by owner_user_id."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_id = validate_uuid_str(research_id, field_name="research_id")
         try:
-            record = self.session.get(ResearchHistoryORM, normalized_id)
+            record = self.session.execute(
+                select(ResearchHistoryORM).where(
+                    ResearchHistoryORM.id == normalized_id,
+                    ResearchHistoryORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
             if record is None:
                 raise RecordNotFoundError(f"Research record '{normalized_id}' was not found.")
             self.session.delete(record)
@@ -408,9 +460,11 @@ class HistoryRepository:
         self,
         title: str,
         *,
+        owner_user_id: str,
         commit: bool = True,
     ) -> ConversationORM:
-        """Create a new study/research conversation."""
+        """Create a new study/research conversation owned by owner_user_id."""
+        owner_id = validate_owner_user_id(owner_user_id)
         clean_title = validate_non_empty_text(
             title,
             field_name="title",
@@ -420,6 +474,7 @@ class HistoryRepository:
         now = _monotonic_utc_now()
         conversation = ConversationORM(
             id=str(uuid.uuid4()),
+            owner_user_id=owner_id,
             title=clean_title,
             created_at=now,
             updated_at=now,
@@ -439,10 +494,12 @@ class HistoryRepository:
     def list_conversations(
         self,
         *,
+        owner_user_id: str,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[tuple[ConversationORM, int]], int]:
-        """List conversations ordered by most recently updated, paired with message counts."""
+        """List conversations owned by owner_user_id ordered by most recently updated."""
+        owner_id = validate_owner_user_id(owner_user_id)
         if isinstance(limit, bool) or not (1 <= limit <= 100):
             raise DatabaseValidationError("limit must be between 1 and 100.")
         if isinstance(offset, bool) or offset < 0:
@@ -451,7 +508,9 @@ class HistoryRepository:
         try:
             total = int(
                 self.session.execute(
-                    select(func.count()).select_from(ConversationORM)
+                    select(func.count())
+                    .select_from(ConversationORM)
+                    .where(ConversationORM.owner_user_id == owner_id)
                 ).scalar_one()
             )
             msg_count_expr = func.count(ConversationMessageORM.id).label("message_count")
@@ -461,6 +520,7 @@ class HistoryRepository:
                     ConversationMessageORM,
                     ConversationMessageORM.conversation_id == ConversationORM.id,
                 )
+                .where(ConversationORM.owner_user_id == owner_id)
                 .group_by(ConversationORM.id)
                 .order_by(ConversationORM.updated_at.desc(), ConversationORM.created_at.desc())
                 .offset(offset)
@@ -471,11 +531,22 @@ class HistoryRepository:
         except SQLAlchemyError as exc:
             raise DatabaseError("Failed to load conversations.") from exc
 
-    def get_conversation(self, conversation_id: str) -> ConversationORM:
-        """Fetch one conversation record by UUID."""
+    def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        owner_user_id: str,
+    ) -> ConversationORM:
+        """Fetch one conversation record owned by owner_user_id."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_id = validate_uuid_str(conversation_id, field_name="conversation_id")
         try:
-            conversation = self.session.get(ConversationORM, normalized_id)
+            conversation = self.session.execute(
+                select(ConversationORM).where(
+                    ConversationORM.id == normalized_id,
+                    ConversationORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
         except SQLAlchemyError as exc:
             raise DatabaseError("Failed to retrieve conversation.") from exc
         if conversation is None:
@@ -488,11 +559,13 @@ class HistoryRepository:
         role: MessageRole | str,
         content: str,
         *,
+        owner_user_id: str,
         research_id: str | None = None,
         workflow_payload: dict[str, Any] | None = None,
         commit: bool = True,
     ) -> ConversationMessageORM:
-        """Append a validated message (and optional workflow snapshot) and update updated_at."""
+        """Append a validated message (and optional workflow snapshot) to an owned conversation."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_conv_id = validate_uuid_str(conversation_id, field_name="conversation_id")
         try:
             resolved_role = role if isinstance(role, MessageRole) else MessageRole(str(role).strip().lower())
@@ -513,9 +586,26 @@ class HistoryRepository:
             raise DatabaseValidationError("workflow snapshot must be a JSON object.")
 
         try:
-            conversation = self.session.get(ConversationORM, normalized_conv_id)
+            conversation = self.session.execute(
+                select(ConversationORM).where(
+                    ConversationORM.id == normalized_conv_id,
+                    ConversationORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
             if conversation is None:
                 raise RecordNotFoundError(f"Conversation '{normalized_conv_id}' was not found.")
+
+            if normalized_research_id is not None:
+                linked_report = self.session.execute(
+                    select(ResearchHistoryORM).where(
+                        ResearchHistoryORM.id == normalized_research_id,
+                        ResearchHistoryORM.owner_user_id == owner_id,
+                    )
+                ).scalar_one_or_none()
+                if linked_report is None:
+                    raise RecordNotFoundError(
+                        f"Research record '{normalized_research_id}' was not found."
+                    )
 
             max_seq = self.session.execute(
                 select(func.coalesce(func.max(ConversationMessageORM.sequence), 0)).where(
@@ -555,11 +645,22 @@ class HistoryRepository:
             self._safe_rollback()
             raise DatabaseError("Failed to save conversation message.") from exc
 
-    def get_conversation_messages(self, conversation_id: str) -> list[ConversationMessageORM]:
-        """Retrieve all messages in a conversation in strict chronological order."""
+    def get_conversation_messages(
+        self,
+        conversation_id: str,
+        *,
+        owner_user_id: str,
+    ) -> list[ConversationMessageORM]:
+        """Retrieve all messages in an owned conversation in strict chronological order."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_conv_id = validate_uuid_str(conversation_id, field_name="conversation_id")
         try:
-            conversation = self.session.get(ConversationORM, normalized_conv_id)
+            conversation = self.session.execute(
+                select(ConversationORM).where(
+                    ConversationORM.id == normalized_conv_id,
+                    ConversationORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
             if conversation is None:
                 raise RecordNotFoundError(f"Conversation '{normalized_conv_id}' was not found.")
             return list(
@@ -580,11 +681,23 @@ class HistoryRepository:
         except SQLAlchemyError as exc:
             raise DatabaseError("Failed to retrieve conversation messages.") from exc
 
-    def delete_conversation(self, conversation_id: str, *, commit: bool = True) -> str:
-        """Delete a conversation and cascade-delete its messages."""
+    def delete_conversation(
+        self,
+        conversation_id: str,
+        *,
+        owner_user_id: str,
+        commit: bool = True,
+    ) -> str:
+        """Delete an owned conversation and cascade-delete its messages and snapshots."""
+        owner_id = validate_owner_user_id(owner_user_id)
         normalized_conv_id = validate_uuid_str(conversation_id, field_name="conversation_id")
         try:
-            conversation = self.session.get(ConversationORM, normalized_conv_id)
+            conversation = self.session.execute(
+                select(ConversationORM).where(
+                    ConversationORM.id == normalized_conv_id,
+                    ConversationORM.owner_user_id == owner_id,
+                )
+            ).scalar_one_or_none()
             if conversation is None:
                 raise RecordNotFoundError(f"Conversation '{normalized_conv_id}' was not found.")
             self.session.delete(conversation)
@@ -602,6 +715,7 @@ class HistoryRepository:
     def persist_interaction(
         self,
         *,
+        owner_user_id: str,
         report: ResearchReport | None,
         save_report: bool,
         conversation_id: str | None,
@@ -609,18 +723,23 @@ class HistoryRepository:
         assistant_content: str | None,
         workflow_payload: dict[str, Any] | None = None,
     ) -> tuple[str | None, bool, str | None]:
-        """Atomically persist a generated research report, workflow snapshot, and/or messages."""
+        """Atomically persist an owner-scoped research report, workflow snapshot, and/or messages."""
+        owner_id = validate_owner_user_id(owner_user_id)
         saved_record_id: str | None = None
         report_created = False
         normalized_conv_id: str | None = None
 
         if conversation_id is not None:
-            conversation = self.get_conversation(conversation_id)
+            conversation = self.get_conversation(conversation_id, owner_user_id=owner_id)
             normalized_conv_id = conversation.id
 
         try:
             if save_report and report is not None:
-                record, report_created = self.save_research_report(report, commit=False)
+                record, report_created = self.save_research_report(
+                    report,
+                    owner_user_id=owner_id,
+                    commit=False,
+                )
                 saved_record_id = record.id
 
             if normalized_conv_id is not None:
@@ -628,6 +747,7 @@ class HistoryRepository:
                     normalized_conv_id,
                     MessageRole.USER,
                     user_question,
+                    owner_user_id=owner_id,
                     commit=False,
                 )
                 if assistant_content and assistant_content.strip():
@@ -635,6 +755,7 @@ class HistoryRepository:
                         normalized_conv_id,
                         MessageRole.ASSISTANT,
                         assistant_content,
+                        owner_user_id=owner_id,
                         research_id=saved_record_id,
                         workflow_payload=workflow_payload,
                         commit=False,

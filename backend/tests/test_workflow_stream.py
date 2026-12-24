@@ -25,8 +25,13 @@ from app.agents import (  # noqa: E402
     WriterAgent,
     WritingStyle,
 )
-from app.api.dependencies import get_history_repository  # noqa: E402
+from app.api.dependencies import (  # noqa: E402
+    enforce_ai_rate_limit,
+    get_current_user,
+    get_history_repository,
+)
 from app.api.workflow import get_orchestrator  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.db import DatabaseError, get_db_session, get_session_factory, reset_database_cache  # noqa: E402
 from app.main import app  # noqa: E402
@@ -110,7 +115,7 @@ class _ReviseOnceWriterProvider:
 
 
 class _FailingPersistRepo:
-    def get_conversation(self, conversation_id: str) -> None:
+    def get_conversation(self, conversation_id: str, **_kwargs) -> None:  # type: ignore[no-untyped-def]
         del conversation_id
         return None
 
@@ -128,6 +133,17 @@ class TestWorkflowStreamingAPI(unittest.TestCase):
         self._env_patch = patch.dict(os.environ, {"DATABASE_URL": self.db_url})
         self._env_patch.start()
         reset_database_cache()
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id="user_stream_test"
+        )
+        app.dependency_overrides[enforce_ai_rate_limit] = lambda: RateLimitDecision(
+            allowed=True,
+            limit=10,
+            remaining=9,
+            reset_timestamp=9999999999.0,
+            retry_after_seconds=0,
+            bypassed_in_dev=True,
+        )
 
     def tearDown(self) -> None:
         app.dependency_overrides.clear()

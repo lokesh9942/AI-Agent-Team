@@ -27,12 +27,15 @@ from app.agents import (
 )
 from app.agents.models import WorkflowResult, validate_question_text
 from app.api.dependencies import (
+    enforce_ai_rate_limit,
+    get_current_user,
     get_history_repository,
     map_db_exception,
     resolve_optional_repository,
 )
 from app.api.plan import PlanResponse, WorkflowStepResponse
 from app.api.research import ResearchResponse, build_research_response
+from app.core import AuthenticatedUser, RateLimitDecision
 from app.db import HistoryRepository, get_db_session, get_session_factory
 
 router = APIRouter(tags=["Workflow"])
@@ -325,6 +328,7 @@ def _persist_workflow_result(
     result: WorkflowResult,
     active_repo: HistoryRepository | object | None,
     *,
+    owner_user_id: str,
     plan_resp: PlanResponse | None = None,
 ) -> tuple[str | None, str | None]:
     """Persist workflow research output, workflow snapshot, and/or messages when requested."""
@@ -369,9 +373,13 @@ def _persist_workflow_result(
             "assistant_content": assistant_msg,
         }
         persist_params = inspect.signature(active_repo.persist_interaction).parameters  # type: ignore[union-attr]
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in persist_params.values()
+        )
+        if "owner_user_id" in persist_params or has_var_kw:
+            persist_kwargs["owner_user_id"] = owner_user_id
         if workflow_payload is not None and (
-            "workflow_payload" in persist_params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in persist_params.values())
+            "workflow_payload" in persist_params or has_var_kw
         ):
             persist_kwargs["workflow_payload"] = workflow_payload
 
@@ -530,13 +538,17 @@ def _validate_and_execute_workflow(
     orchestrator: MultiAgentOrchestrator,
     repo: HistoryRepository | None,
     *,
+    owner_user_id: str,
     stage_observer: StageObserver | None = None,
 ) -> WorkflowResponse:
     """Execute the multi-agent workflow, persist interactions, and format WorkflowResponse."""
     active_repo = resolve_optional_repository(repo)
     if active_repo is not None and payload.conversation_id is not None:
         try:
-            active_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+            active_repo.get_conversation(  # type: ignore[union-attr]
+                payload.conversation_id,
+                owner_user_id=owner_user_id,
+            )
         except Exception as exc:
             map_db_exception(exc)
 
@@ -549,6 +561,7 @@ def _validate_and_execute_workflow(
         payload,
         result,
         active_repo,
+        owner_user_id=owner_user_id,
         plan_resp=plan_resp,
     )
     return _build_workflow_response(
@@ -559,44 +572,34 @@ def _validate_and_execute_workflow(
     )
 
 
-class _DisconnectTrackingStreamingResponse(StreamingResponse):
-    """StreamingResponse that triggers a callback immediately when the response stream ends or aborts."""
-
-    def __init__(
-        self,
-        content: AsyncIterator[str],
-        *,
-        on_close: Callable[[], None],
-        media_type: str = "text/event-stream",
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        super().__init__(content, media_type=media_type, headers=headers)
-        self._on_close = on_close
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            self._on_close()
-
-
 @router.post(
     "/workflow",
     response_model=WorkflowResponse,
     summary="Run an intelligent, dynamic multi-agent workflow",
     responses={
         400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Specified conversation_id was not found."},
+        429: {"description": "Rate limit exceeded."},
         500: {"description": "Saving workflow results to the database failed."},
+        503: {"description": "Authentication or rate-limiting service is unavailable."},
     },
 )
 def run_multi_agent_workflow(
     payload: WorkflowRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    _rate_limit: RateLimitDecision = Depends(enforce_ai_rate_limit),
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
     repo: HistoryRepository | None = Depends(get_history_repository),
 ) -> WorkflowResponse:
     """Classify the request, select required agents, execute them with progress tracking, and return results."""
-    return _validate_and_execute_workflow(payload, orchestrator, repo)
+    del _rate_limit
+    return _validate_and_execute_workflow(
+        payload,
+        orchestrator,
+        repo,
+        owner_user_id=current_user.user_id,
+    )
 
 
 class _DisconnectTrackingStreamingResponse(StreamingResponse):
@@ -626,12 +629,17 @@ class _DisconnectTrackingStreamingResponse(StreamingResponse):
     responses={
         200: {"description": "Server-Sent Events stream of live stage updates followed by the final WorkflowResponse."},
         400: {"description": "Question, conversation_id, or workflow configuration is invalid."},
+        401: {"description": "Missing or invalid authentication token."},
         404: {"description": "Specified conversation_id was not found."},
+        429: {"description": "Rate limit exceeded."},
+        503: {"description": "Authentication or rate-limiting service is unavailable."},
     },
 )
 async def stream_multi_agent_workflow(
     payload: WorkflowRequest,
     request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    rate_limit: RateLimitDecision = Depends(enforce_ai_rate_limit),
     orchestrator: MultiAgentOrchestrator = Depends(get_orchestrator),
 ) -> StreamingResponse:
     """Execute the multi-agent workflow in a background thread and stream real stage updates via SSE."""
@@ -646,7 +654,10 @@ async def stream_multi_agent_workflow(
     if payload.conversation_id is not None:
         with _open_stream_repository(request) as precheck_repo:
             try:
-                precheck_repo.get_conversation(payload.conversation_id)  # type: ignore[union-attr]
+                precheck_repo.get_conversation(  # type: ignore[union-attr]
+                    payload.conversation_id,
+                    owner_user_id=current_user.user_id,
+                )
             except Exception as exc:
                 map_db_exception(exc)
 
@@ -691,6 +702,7 @@ async def stream_multi_agent_workflow(
                         payload,
                         result,
                         worker_repo,
+                        owner_user_id=current_user.user_id,
                         plan_resp=plan_resp,
                     )
 
@@ -746,5 +758,6 @@ async def stream_multi_agent_workflow(
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+            **rate_limit.response_headers(),
         },
     )

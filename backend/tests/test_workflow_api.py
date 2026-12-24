@@ -5,11 +5,17 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -24,6 +30,7 @@ from app.agents import (  # noqa: E402
     ResearchSection,
 )
 from app.api.workflow import WorkflowRequest, run_multi_agent_workflow  # noqa: E402
+from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 
 
 def _get_free_port() -> int:
@@ -68,14 +75,53 @@ class TestWorkflowAPIEndpoints(unittest.TestCase):
     base_url: str
     proc: subprocess.Popen[bytes]
     opener: urllib.request.OpenerDirector
+    jwks_server: ThreadingHTTPServer
+    jwks_thread: threading.Thread
+    tmpdir: tempfile.TemporaryDirectory[str]
+    auth_token: str
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+        public_jwk["kid"] = "workflow-test-key"
+        public_jwk["use"] = "sig"
+        public_jwk["alg"] = "RS256"
+        jwks_payload = json.dumps({"keys": [public_jwk]}).encode("utf-8")
+
+        class _JWKSHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(jwks_payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+                del format, args
+
+        cls.jwks_server = ThreadingHTTPServer(("127.0.0.1", 0), _JWKSHandler)
+        cls.jwks_thread = threading.Thread(target=cls.jwks_server.serve_forever, daemon=True)
+        cls.jwks_thread.start()
+        issuer = f"http://127.0.0.1:{cls.jwks_server.server_port}"
+        now = int(time.time())
+        cls.auth_token = jwt.encode(
+            {"sub": "user_workflow_http", "iss": issuer, "iat": now, "exp": now + 300},
+            private_key,
+            algorithm="RS256",
+            headers={"kid": "workflow-test-key"},
+        )
+
         cls.port = _get_free_port()
         cls.base_url = f"http://127.0.0.1:{cls.port}"
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         clean_env = os.environ.copy()
+        clean_env["APP_ENV"] = "development"
+        clean_env["RATE_LIMIT_ALLOW_DEV_PASSTHROUGH"] = "true"
+        clean_env["CLERK_ISSUER"] = issuer
+        clean_env["CLERK_JWKS_URL"] = f"{issuer}/.well-known/jwks.json"
+        clean_env["DATABASE_URL"] = f"sqlite:///{(Path(cls.tmpdir.name) / 'workflow_sub.db').as_posix()}"
         clean_env["GEMINI_API_KEY"] = ""
         clean_env["TAVILY_API_KEY"] = ""
 
@@ -118,13 +164,27 @@ class TestWorkflowAPIEndpoints(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
                 cls.proc.wait(timeout=5)
+        if getattr(cls, "jwks_server", None):
+            cls.jwks_server.shutdown()
+            cls.jwks_server.server_close()
+        if getattr(cls, "tmpdir", None):
+            cls.tmpdir.cleanup()
 
-    def _post_json(self, path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+    def _post_json(
+        self,
+        path: str,
+        payload: dict[str, object],
+        *,
+        authenticated: bool = True,
+    ) -> tuple[int, dict[str, object]]:
         data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if authenticated:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
         req = urllib.request.Request(
             f"{self.base_url}{path}",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -196,6 +256,15 @@ class TestWorkflowAPIEndpoints(unittest.TestCase):
                 auto_revise=True,
                 max_revisions=1,
             ),
+            current_user=AuthenticatedUser(user_id="user_wf_unit"),
+            _rate_limit=RateLimitDecision(
+                allowed=True,
+                limit=10,
+                remaining=9,
+                reset_timestamp=9999999999.0,
+                retry_after_seconds=0,
+                bypassed_in_dev=True,
+            ),
             orchestrator=orchestrator,
         )
 
@@ -218,7 +287,19 @@ class TestWorkflowAPIEndpoints(unittest.TestCase):
             research_agent=ResearchAgent(provider=_MockResearchProvider())
         )
         with self.assertRaises(HTTPException) as ctx:
-            run_multi_agent_workflow(WorkflowRequest(question="  "), orchestrator=orchestrator)
+            run_multi_agent_workflow(
+                WorkflowRequest(question="  "),
+                current_user=AuthenticatedUser(user_id="user_wf_unit"),
+                _rate_limit=RateLimitDecision(
+                    allowed=True,
+                    limit=10,
+                    remaining=9,
+                    reset_timestamp=9999999999.0,
+                    retry_after_seconds=0,
+                    bypassed_in_dev=True,
+                ),
+                orchestrator=orchestrator,
+            )
         self.assertEqual(ctx.exception.status_code, 400)
 
 
