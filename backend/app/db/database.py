@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, normalize_database_url
 
 
 class DatabaseError(Exception):
@@ -69,7 +69,7 @@ def _ensure_sqlite_parent_directory(resolved_url: str) -> None:
 
 def _create_engine_for_url(resolved_url: str) -> Engine:
     """Build a configured SQLAlchemy Engine for SQLite or another SQL backend."""
-    is_sqlite = resolved_url.startswith("sqlite:")
+    is_sqlite = resolved_url.lower().startswith("sqlite:")
     try:
         if is_sqlite:
             _ensure_sqlite_parent_directory(resolved_url)
@@ -89,8 +89,8 @@ def _create_engine_for_url(resolved_url: str) -> Engine:
             return engine
 
         return create_engine(resolved_url, pool_pre_ping=True)
-    except (SQLAlchemyError, OSError, ValueError) as exc:
-        raise DatabaseError("Unable to initialize the database engine.") from exc
+    except (SQLAlchemyError, OSError, ValueError):
+        raise DatabaseError("Unable to initialize the database engine.") from None
 
 
 def get_engine(
@@ -286,8 +286,8 @@ def init_database(
             _INITIALIZED_URLS.add(resolved_url)
     except DatabaseError:
         raise
-    except (SQLAlchemyError, OSError) as exc:
-        raise DatabaseError("Failed to initialize database tables.") from exc
+    except (SQLAlchemyError, OSError):
+        raise DatabaseError("Failed to initialize database tables.") from None
 
     return engine
 

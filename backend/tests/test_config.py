@@ -27,6 +27,7 @@ from app.core.config import (  # noqa: E402
     ConfigurationError,
     Settings,
     get_settings,
+    normalize_database_url,
 )
 
 
@@ -221,6 +222,70 @@ class TestConfig(unittest.TestCase):
         with patch.dict(os.environ, {"CORS_ORIGINS": "not-an-origin"}, clear=True):
             with self.assertRaises(ConfigurationError):
                 get_settings(env_paths=())
+
+    def test_database_url_normalization_preserves_credentials_queries_sqlite_and_other_schemes(
+        self,
+    ) -> None:
+        encoded_creds = "neon_user:p%40ss%2F%3A%2B%21word%23"
+        query = "?sslmode=require&channel_binding=require"
+
+        postgres_legacy = f"postgres://{encoded_creds}@ep-cool-123.us-east-2.aws.neon.tech:5432/neondb{query}"
+        postgresql_bare = f"postgresql://{encoded_creds}@ep-cool-123.us-east-2.aws.neon.tech:5432/neondb{query}"
+        postgresql_psycopg = f"postgresql+psycopg://{encoded_creds}@ep-cool-123.us-east-2.aws.neon.tech:5432/neondb{query}"
+
+        # 1-3, 5-6. postgres:// & postgresql:// -> postgresql+psycopg:// while preserving special creds & query params.
+        self.assertEqual(normalize_database_url(postgres_legacy), postgresql_psycopg)
+        self.assertEqual(normalize_database_url(postgresql_bare), postgresql_psycopg)
+        self.assertEqual(normalize_database_url(postgresql_psycopg), postgresql_psycopg)
+
+        with patch.dict(os.environ, {"DATABASE_URL": postgres_legacy}, clear=True):
+            legacy_settings = get_settings(env_paths=())
+        self.assertEqual(legacy_settings.resolved_database_url, postgresql_psycopg)
+        self.assertEqual(legacy_settings.database_backend, "postgresql")
+        self.assertNotIn("p%40ss", repr(legacy_settings))
+
+        with patch.dict(os.environ, {"DATABASE_URL": postgresql_bare}, clear=True):
+            bare_settings = get_settings(env_paths=())
+        self.assertEqual(bare_settings.resolved_database_url, postgresql_psycopg)
+
+        with patch.dict(os.environ, {"DATABASE_URL": postgresql_psycopg}, clear=True):
+            psycopg_settings = get_settings(env_paths=())
+        self.assertEqual(psycopg_settings.resolved_database_url, postgresql_psycopg)
+
+        # 4. SQLite URLs remain SQLite (unchanged semantics).
+        for sqlite_url in (
+            "sqlite:///:memory:",
+            "sqlite:////var/data/ai_agent_team.db",
+        ):
+            self.assertEqual(normalize_database_url(sqlite_url), sqlite_url)
+            self.assertEqual(Settings(database_url=sqlite_url).resolved_database_url, sqlite_url)
+        relative_sqlite = "sqlite:///./ai_agent_team.db"
+        self.assertEqual(normalize_database_url(relative_sqlite), relative_sqlite)
+        resolved_sqlite = Settings(database_url=relative_sqlite).resolved_database_url
+        self.assertTrue(resolved_sqlite.startswith("sqlite:///"))
+        self.assertTrue(resolved_sqlite.endswith("/backend/ai_agent_team.db"))
+
+        # 7. Unsupported or unrelated schemes are never silently rewritten to psycopg.
+        for other_url in (
+            "mysql://user:pw@localhost:3306/app",
+            "mysql+pymysql://user:pw@localhost:3306/app?charset=utf8mb4",
+            "postgresql+asyncpg://user:pw@localhost:5432/app",
+            "oracle://user:pw@localhost:1521/orcl",
+        ):
+            with self.subTest(other_url=other_url):
+                self.assertEqual(normalize_database_url(other_url), other_url)
+                self.assertEqual(Settings(database_url=other_url).resolved_database_url, other_url)
+
+        # Secrets in invalid DB URLs must never appear in raised ConfigurationError messages.
+        secret_pw = "ultra_secret_db_pw_999"
+        with patch.dict(
+            os.environ,
+            {"DATABASE_URL": f"postgres://user:{secret_pw}@[invalid-ipv6/neondb"},
+            clear=True,
+        ):
+            with self.assertRaises(ConfigurationError) as ctx:
+                get_settings(env_paths=())
+        self.assertNotIn(secret_pw, str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from app.core.config import (
     ConfigurationError,
     Settings,
     get_settings,
+    normalize_database_url,
 )
 from app.core.rate_limit import (
     RateLimitDecision,
@@ -69,4 +70,5 @@ __all__ = [
     "clear_rate_limiter_cache",
     "extract_client_ip",
     "get_settings",
+    "normalize_database_url",
 ]

@@ -206,6 +206,19 @@ def _validate_http_url_setting(
     return cleaned.rstrip("/") if strip_trailing_slash else cleaned
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize legacy or bare PostgreSQL schemes to SQLAlchemy's psycopg v3 dialect."""
+    if not isinstance(database_url, str):
+        return database_url  # type: ignore[unreachable]
+    cleaned = database_url.strip()
+    if "://" not in cleaned:
+        return cleaned
+    scheme, remainder = cleaned.split("://", 1)
+    if scheme.lower() in {"postgres", "postgresql"}:
+        return f"postgresql+psycopg://{remainder}"
+    return cleaned
+
+
 def _validate_database_url(raw_url: str | None) -> str:
     """Validate DATABASE_URL syntax without revealing database credentials."""
     if raw_url is None or not raw_url.strip():
@@ -217,10 +230,13 @@ def _validate_database_url(raw_url: str | None) -> str:
         raise ConfigurationError(
             "DATABASE_URL must be a valid SQLAlchemy URL (for example, sqlite:///./ai_agent_team.db)."
         )
-    parsed = urllib.parse.urlparse(cleaned)
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        raise ConfigurationError("DATABASE_URL is not a valid database connection URL.") from None
     if not parsed.scheme or not parsed.scheme.replace("+", "").replace("_", "").isalnum():
         raise ConfigurationError("DATABASE_URL has an invalid database scheme.")
-    if cleaned.startswith("sqlite:"):
+    if cleaned.lower().startswith("sqlite:"):
         _resolve_sqlite_url(cleaned)
         if cleaned in ("sqlite://", "sqlite:///", "sqlite:////"):
             raise ConfigurationError("SQLite DATABASE_URL must include a database file path or ':memory:'.")
@@ -387,13 +403,16 @@ class Settings:
 
     @property
     def resolved_database_url(self) -> str:
-        """Return the SQLAlchemy URL with relative SQLite paths resolved against backend/."""
-        return _resolve_sqlite_url(self.database_url)
+        """Return the SQLAlchemy URL normalized for runtime (SQLite paths and psycopg dialect)."""
+        return normalize_database_url(_resolve_sqlite_url(self.database_url))
 
     @property
     def database_backend(self) -> str:
         """Return a safe backend name without revealing paths or credentials."""
-        scheme = urllib.parse.urlparse(self.database_url).scheme.lower()
+        try:
+            scheme = urllib.parse.urlparse(self.resolved_database_url).scheme.lower()
+        except ValueError:
+            return "unknown"
         return scheme.split("+", 1)[0] or "unknown"
 
     @property

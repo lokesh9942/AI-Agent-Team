@@ -5,10 +5,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -33,6 +34,7 @@ from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.db import (  # noqa: E402
     DatabaseError,
     HistoryRepository,
+    get_engine,
     init_database,
     reset_database_cache,
 )
@@ -586,6 +588,56 @@ class TestDatabaseAndHistoryAPI(unittest.TestCase):
             # 3. Deleting conversation cascades cleanly and leaves zero broken references.
             self.assertEqual(client.delete(f"/conversations/{conv_id}").status_code, 200)
             self.assertEqual(client.delete(f"/conversations/{conv2_id}").status_code, 200)
+
+    def test_postgresql_psycopg_engine_normalization_and_sqlite_init_preserved(self) -> None:
+        # 1. Normalized Neon-style URLs configure SQLAlchemy with psycopg v3 dialect + pool_pre_ping.
+        secret = "s3cr3t%40%2Fpw"
+        expected_url = (
+            f"postgresql+psycopg://neon_user:{secret}@ep-example.us-east-2.aws.neon.tech:5432/"
+            "neondb?sslmode=require&channel_binding=require"
+        )
+        for raw_url in (
+            f"postgres://neon_user:{secret}@ep-example.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&channel_binding=require",
+            f"postgresql://neon_user:{secret}@ep-example.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&channel_binding=require",
+            expected_url,
+        ):
+            with self.subTest(raw_url=raw_url):
+                reset_database_cache()
+                fake_engine = SimpleNamespace(dispose=lambda: None)
+                with patch("app.db.database.create_engine", return_value=fake_engine) as mock_create:
+                    engine = get_engine(database_url=raw_url)
+                self.assertIs(engine, fake_engine)
+                mock_create.assert_called_once_with(expected_url, pool_pre_ping=True)
+                reset_database_cache()
+
+        # 2. Unsupported scheme fails cleanly with DatabaseError without exposing credentials.
+        with self.assertRaises(DatabaseError) as ctx:
+            get_engine(database_url=f"unsupporteddb://neon_user:{secret}@localhost/test")
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+        # 3. Existing SQLite initialization, PRAGMA foreign_keys=ON, and all 4 tables keep working.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sqlite_path = Path(tmpdir) / "regression_sqlite.db"
+            sqlite_url = f"sqlite:///{sqlite_path.as_posix()}"
+            try:
+                sqlite_engine = init_database(database_url=sqlite_url)
+                self.assertEqual(sqlite_engine.dialect.name, "sqlite")
+                tables = set(inspect(sqlite_engine).get_table_names())
+                self.assertEqual(
+                    tables,
+                    {
+                        "research_history",
+                        "conversations",
+                        "conversation_messages",
+                        "workflow_snapshots",
+                    },
+                )
+                with sqlite_engine.connect() as conn:
+                    fk_enabled = conn.execute(text("PRAGMA foreign_keys")).scalar_one()
+                    self.assertEqual(fk_enabled, 1)
+            finally:
+                reset_database_cache()
 
 
 if __name__ == "__main__":

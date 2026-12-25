@@ -10,6 +10,7 @@ from app.db.database import (
     get_engine,
     get_session_factory,
     init_database,
+    normalize_database_url,
     reset_database_cache,
 )
 from app.db.models import (
@@ -55,6 +56,7 @@ __all__ = [
     "get_engine",
     "get_session_factory",
     "init_database",
+    "normalize_database_url",
     "orm_to_research_report",
     "reset_database_cache",
     "validate_non_empty_text",
