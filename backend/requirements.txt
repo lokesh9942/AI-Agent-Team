@@ -5,3 +5,5 @@ sqlalchemy==2.1.10
 PyJWT[crypto]==2.15.1
 upstash-ratelimit==1.2.0
 upstash-redis==1.10.0
+httpx==0.29.0
+httpx2==2.18.1
