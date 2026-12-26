@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     conversations_router,
+    health_router,
     history_router,
     plan_router,
     research_router,
@@ -45,6 +46,7 @@ app.add_middleware(
     ],
 )
 
+app.include_router(health_router)
 app.include_router(plan_router)
 app.include_router(research_router)
 app.include_router(workflow_router)
