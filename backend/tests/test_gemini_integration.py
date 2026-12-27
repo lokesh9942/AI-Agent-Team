@@ -494,8 +494,10 @@ class TestGeminiDay8Integration(unittest.TestCase):
                         str(err_ctx.exception),
                         "Gemini API service is temporarily unavailable. Please try again later.",
                     )
-                    self.assertEqual(len(log_ctx.records), 1)
-                    record = log_ctx.records[0]
+                    self.assertEqual(len(log_ctx.records), 2)
+                    self.assertIn("event=gemini_request_succeeded", log_ctx.records[0].getMessage())
+                    self.assertIn("stage=models.get", log_ctx.records[0].getMessage())
+                    record = log_ctx.records[1]
                     msg = record.getMessage()
                     self.assertEqual(record.levelno, logging.ERROR)
                     self.assertIsNone(record.exc_info)
@@ -539,9 +541,11 @@ class TestGeminiDay8Integration(unittest.TestCase):
             "Gemini API service is temporarily unavailable. Please try again later.",
         )
         self.assertEqual(sleeps, [0.5, 1.0])
-        self.assertEqual(len(log_ctx.records), 3)
+        self.assertEqual(len(log_ctx.records), 4)
+        self.assertIn("event=gemini_request_succeeded", log_ctx.records[0].getMessage())
+        self.assertIn("stage=models.get", log_ctx.records[0].getMessage())
 
-        r1, r2, r3 = log_ctx.records
+        r1, r2, r3 = log_ctx.records[1:]
         self.assertEqual(r1.levelno, logging.WARNING)
         self.assertIn("attempt=1 max_attempts=3", r1.getMessage())
         self.assertIn("will_retry=True retry_delay_s=0.5", r1.getMessage())
@@ -593,7 +597,10 @@ class TestGeminiDay8Integration(unittest.TestCase):
             str(create_err.exception),
             "Gemini API service is temporarily unavailable. Please try again later.",
         )
-        self.assertIn("stage=interactions.create", create_logs.records[0].getMessage())
+        self.assertEqual(len(create_logs.records), 2)
+        self.assertIn("event=gemini_request_succeeded", create_logs.records[0].getMessage())
+        self.assertIn("stage=models.get", create_logs.records[0].getMessage())
+        self.assertIn("stage=interactions.create", create_logs.records[1].getMessage())
 
     def test_logs_distinguish_timeout_from_upstream_5xx(self) -> None:
         settings = Settings(
@@ -632,7 +639,10 @@ class TestGeminiDay8Integration(unittest.TestCase):
                         ResearchAgent(provider=provider).research("Explain latency")
 
                 self.assertEqual(str(err_ctx.exception), expected_message)
-                msg = log_ctx.records[0].getMessage()
+                self.assertEqual(len(log_ctx.records), 2)
+                self.assertIn("event=gemini_request_succeeded", log_ctx.records[0].getMessage())
+                self.assertIn("stage=models.get", log_ctx.records[0].getMessage())
+                msg = log_ctx.records[1].getMessage()
                 self.assertIn(f"error_category={expected_category}", msg)
                 self.assertIn(f"http_status={expected_status}", msg)
 
@@ -686,6 +696,175 @@ class TestGeminiDay8Integration(unittest.TestCase):
         kwargs = mock_basic_config.call_args.kwargs
         self.assertEqual(kwargs.get("level"), logging.INFO)
         self.assertIs(kwargs.get("stream"), sys.stdout)
+
+    def test_logs_success_events_for_models_get_and_interactions_create_with_usage(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_max_retries=1,
+        )
+        interaction_result = SimpleNamespace(
+            status="completed",
+            output_text=_valid_json_str(),
+            usage=SimpleNamespace(
+                total_input_tokens=120,
+                total_output_tokens=450,
+                total_thought_tokens=80,
+                total_tokens=650,
+            ),
+        )
+        client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-helium")],
+            interaction_outcomes=[interaction_result],
+        )
+        provider = GeminiResearchProvider(settings=settings, client_factory=lambda _k: client)
+
+        # Deterministic monotonic clock: models.get = 350ms, interactions.create = 1240ms
+        with patch(
+            "app.services.gemini_client.time.monotonic",
+            side_effect=[10.0, 10.35, 20.0, 21.24],
+        ):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                report = ResearchAgent(provider=provider).research("What is Python?")
+
+        self.assertEqual(report.title, "How Neural Networks Learn")
+        self.assertEqual(len(log_ctx.records), 2)
+
+        model_rec, create_rec = log_ctx.records
+        self.assertEqual(model_rec.levelno, logging.INFO)
+        self.assertIsNone(model_rec.exc_info)
+        model_msg = model_rec.getMessage()
+        self.assertIn("event=gemini_request_succeeded", model_msg)
+        self.assertIn("stage=models.get", model_msg)
+        self.assertIn("model=gemini-helium", model_msg)
+        self.assertIn("attempt=1", model_msg)
+        self.assertIn("elapsed_ms=350", model_msg)
+        self.assertNotIn("input_tokens=", model_msg)
+
+        self.assertEqual(create_rec.levelno, logging.INFO)
+        self.assertIsNone(create_rec.exc_info)
+        create_msg = create_rec.getMessage()
+        self.assertIn("event=gemini_request_succeeded", create_msg)
+        self.assertIn("stage=interactions.create", create_msg)
+        self.assertIn("model=gemini-helium", create_msg)
+        self.assertIn("attempt=1", create_msg)
+        self.assertIn("elapsed_ms=1240", create_msg)
+        self.assertIn("input_tokens=120", create_msg)
+        self.assertIn("output_tokens=450", create_msg)
+        self.assertIn("thought_tokens=80", create_msg)
+        self.assertIn("total_tokens=650", create_msg)
+
+    def test_failed_operations_never_emit_success_event_and_retry_logs_attempt_number(self) -> None:
+        sleeps: list[float] = []
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.5,
+        )
+        err_503 = genai_errors.APIError(503, {"error": {"message": "busy"}}, None)
+
+        # Completely failing call emits zero success events for the failed stage.
+        fail_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-helium")],
+            interaction_outcomes=[err_503, err_503],
+        )
+        fail_provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: fail_client,
+            sleep_fn=sleeps.append,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as fail_logs:
+            with self.assertRaises(ResearchGenerationError):
+                ResearchAgent(provider=fail_provider).research("Explain HTTP")
+
+        create_successes = [
+            rec.getMessage()
+            for rec in fail_logs.records
+            if "event=gemini_request_succeeded" in rec.getMessage()
+            and "stage=interactions.create" in rec.getMessage()
+        ]
+        self.assertEqual(create_successes, [])
+
+        # Transient failure on attempt 1 followed by success on attempt 2 logs attempt=2.
+        retry_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-helium")],
+            interaction_outcomes=[
+                err_503,
+                SimpleNamespace(status="completed", output_text=_valid_json_str()),
+            ],
+        )
+        retry_provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: retry_client,
+            sleep_fn=sleeps.append,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as retry_logs:
+            ResearchAgent(provider=retry_provider).research("Explain HTTP")
+
+        messages = [rec.getMessage() for rec in retry_logs.records]
+        self.assertTrue(any("event=gemini_request_failed" in m and "attempt=1" in m for m in messages))
+        self.assertTrue(
+            any(
+                "event=gemini_request_succeeded" in m
+                and "stage=interactions.create" in m
+                and "attempt=2" in m
+                for m in messages
+            )
+        )
+
+    def test_success_logs_never_leak_prompts_keys_jwts_bodies_or_bad_usage_types(self) -> None:
+        fake_key = "AIzaSySuccessLeakCheck123456"
+        fake_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyX3N1YyJ9.sig"
+        private_question = f"PRIVATE_QUESTION_999 Bearer {fake_jwt}"
+        private_context = f"PRIVATE_CONTEXT_888 key={fake_key}"
+        raw_output = _valid_json_str(
+            title="RAW_RESPONSE_TITLE_777",
+            conclusion=f"RAW_RESPONSE_BODY_666 {fake_key}",
+        )
+        settings = Settings(
+            gemini_api_key=fake_key,
+            gemini_model="gemini-helium",
+            gemini_max_retries=0,
+        )
+        interaction_result = SimpleNamespace(
+            status="completed",
+            output_text=raw_output,
+            usage=SimpleNamespace(
+                total_input_tokens=f"leak-{fake_key}",
+                total_output_tokens=True,
+                total_thought_tokens=-10,
+                total_tokens=250,
+            ),
+        )
+        client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-helium")],
+            interaction_outcomes=[interaction_result],
+        )
+        provider = GeminiResearchProvider(settings=settings, client_factory=lambda _k: client)
+
+        with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+            ResearchAgent(provider=provider).research(private_question, context=private_context)
+
+        all_log_text = "\n".join(
+            f"{rec.getMessage()} {rec.exc_text or ''}" for rec in log_ctx.records
+        )
+        for forbidden in (
+            fake_key,
+            fake_jwt,
+            "Bearer ",
+            "PRIVATE_QUESTION_999",
+            "PRIVATE_CONTEXT_888",
+            "RAW_RESPONSE_TITLE_777",
+            "RAW_RESPONSE_BODY_666",
+            "input_tokens=",
+            "output_tokens=",
+            "thought_tokens=",
+        ):
+            self.assertNotIn(forbidden, all_log_text)
+        self.assertIn("total_tokens=250", all_log_text)
+        for rec in log_ctx.records:
+            self.assertIsNone(rec.exc_info)
 
 
 if __name__ == "__main__":

@@ -239,6 +239,48 @@ def _log_gemini_failure(
         logger.error("%s", message)
 
 
+_SAFE_USAGE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("total_input_tokens", "input_tokens"),
+    ("total_output_tokens", "output_tokens"),
+    ("total_thought_tokens", "thought_tokens"),
+    ("total_tokens", "total_tokens"),
+)
+
+
+def _extract_safe_usage_fields(result: Any) -> dict[str, int]:
+    """Extract only non-negative integer token counts from an Interaction usage object."""
+    usage = getattr(result, "usage", None)
+    if usage is None:
+        return {}
+    extracted: dict[str, int] = {}
+    for attr_name, log_key in _SAFE_USAGE_FIELDS:
+        val = getattr(usage, attr_name, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            extracted[log_key] = val
+    return extracted
+
+
+def _log_gemini_success(
+    *,
+    stage: str,
+    model: str,
+    attempt: int,
+    elapsed_ms: int,
+    result: Any = None,
+) -> None:
+    """Log Gemini success using an explicit allowlist of safe diagnostic fields only."""
+    fields: dict[str, object] = {
+        "event": "gemini_request_succeeded",
+        "stage": stage,
+        "model": model,
+        "attempt": attempt,
+        "elapsed_ms": max(0, int(elapsed_ms)),
+    }
+    fields.update(_extract_safe_usage_fields(result))
+    message = " ".join(f"{key}={value}" for key, value in fields.items())
+    logger.info("%s", message)
+
+
 def _strip_json_code_fence(raw_output: str) -> str:
     """Remove optional surrounding ```json ... ``` markdown fences if present."""
     match = _JSON_FENCE_PATTERN.match(raw_output)
@@ -303,7 +345,7 @@ class GeminiResearchProvider:
         for attempt in range(max_attempts):
             started = time.monotonic()
             try:
-                return operation()
+                result = operation()
             except Exception as exc:
                 last_exc = exc
                 elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -323,6 +365,16 @@ class GeminiResearchProvider:
                     raise
                 if delay > 0:
                     self._sleep_fn(delay)
+                continue
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            _log_gemini_success(
+                stage=stage,
+                model=self.model,
+                attempt=attempt + 1,
+                elapsed_ms=elapsed_ms,
+                result=result,
+            )
+            return result
 
         assert last_exc is not None
         raise last_exc
