@@ -1,5 +1,7 @@
 """FastAPI application entry point for AI Agent Team – Smart Research & Study Assistant."""
 
+import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -16,6 +18,20 @@ from app.api import (
 )
 from app.core import get_settings
 from app.db import init_database
+
+
+def _configure_logging() -> None:
+    """Ensure application diagnostic logs reach stdout on container platforms like Render."""
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            stream=sys.stdout,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+
+
+_configure_logging()
 
 
 @asynccontextmanager

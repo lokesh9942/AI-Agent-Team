@@ -1,6 +1,7 @@
 """Day 8 unit tests for Gemini AI quality, timeouts, retries, errors, and validation."""
 
 import json
+import logging
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import httpx2
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -15,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from google.genai import errors as genai_errors  # noqa: E402
+from google.genai._gaos.errors.genaierror import GenAiError  # noqa: E402
 
 from app.agents import (  # noqa: E402
     GeminiRateLimitError,
@@ -460,6 +463,229 @@ class TestGeminiDay8Integration(unittest.TestCase):
             self.assertIn("timed out after 12s", str(ctx.exception).lower())
         finally:
             client.close()
+
+    def test_logs_upstream_500_502_503_diagnostics_with_unchanged_messages(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-4-hydrogen",
+            gemini_max_retries=0,
+        )
+        for status_code in (500, 502, 503):
+            raw_resp = httpx.Response(status_code=status_code, text="upstream error payload")
+            exceptions = (
+                GenAiError("upstream failed", raw_response=raw_resp, body="upstream error payload"),
+                genai_errors.ServerError(status_code, {"error": {"message": "server error"}}, None),
+            )
+            for exc in exceptions:
+                with self.subTest(status_code=status_code, exc_type=type(exc).__name__):
+                    client = _SequenceClient(
+                        model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+                        interaction_outcomes=[exc],
+                    )
+                    provider = GeminiResearchProvider(
+                        settings=settings,
+                        client_factory=lambda _k: client,
+                    )
+                    with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                        with self.assertRaises(ResearchGenerationError) as err_ctx:
+                            ResearchAgent(provider=provider).research("Explain HTTP status codes")
+
+                    self.assertEqual(
+                        str(err_ctx.exception),
+                        "Gemini API service is temporarily unavailable. Please try again later.",
+                    )
+                    self.assertEqual(len(log_ctx.records), 1)
+                    record = log_ctx.records[0]
+                    msg = record.getMessage()
+                    self.assertEqual(record.levelno, logging.ERROR)
+                    self.assertIsNone(record.exc_info)
+                    self.assertIn("event=gemini_request_failed", msg)
+                    self.assertIn("stage=interactions.create", msg)
+                    self.assertIn("model=gemini-4-hydrogen", msg)
+                    self.assertIn(f"exception_type={type(exc).__name__}", msg)
+                    self.assertIn(f"http_status={status_code}", msg)
+                    self.assertIn("error_category=upstream_5xx", msg)
+                    self.assertIn("attempt=1", msg)
+                    self.assertIn("max_attempts=1", msg)
+                    self.assertIn("elapsed_ms=", msg)
+                    self.assertIn("will_retry=False", msg)
+                    self.assertNotIn("retry_delay_s=", msg)
+
+    def test_logs_retry_sequence_and_exhausted_retries(self) -> None:
+        sleeps: list[float] = []
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-4-hydrogen",
+            gemini_max_retries=2,
+            gemini_retry_delay_seconds=0.5,
+        )
+        raw_503 = httpx.Response(status_code=503, text="busy")
+        exc_503 = GenAiError("overloaded", raw_response=raw_503, body="busy")
+        client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[exc_503, exc_503, exc_503],
+        )
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: client,
+            sleep_fn=sleeps.append,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+            with self.assertRaises(ResearchGenerationError) as err_ctx:
+                ResearchAgent(provider=provider).research("Explain exponential backoff")
+
+        self.assertEqual(
+            str(err_ctx.exception),
+            "Gemini API service is temporarily unavailable. Please try again later.",
+        )
+        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(len(log_ctx.records), 3)
+
+        r1, r2, r3 = log_ctx.records
+        self.assertEqual(r1.levelno, logging.WARNING)
+        self.assertIn("attempt=1 max_attempts=3", r1.getMessage())
+        self.assertIn("will_retry=True retry_delay_s=0.5", r1.getMessage())
+
+        self.assertEqual(r2.levelno, logging.WARNING)
+        self.assertIn("attempt=2 max_attempts=3", r2.getMessage())
+        self.assertIn("will_retry=True retry_delay_s=1.0", r2.getMessage())
+
+        self.assertEqual(r3.levelno, logging.ERROR)
+        self.assertIn("attempt=3 max_attempts=3", r3.getMessage())
+        self.assertIn("will_retry=False", r3.getMessage())
+        self.assertNotIn("retry_delay_s=", r3.getMessage())
+
+    def test_logs_distinguish_models_get_and_interactions_create_stages(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-4-hydrogen",
+            gemini_max_retries=0,
+        )
+        err_503 = genai_errors.APIError(503, {"error": {"message": "down"}}, None)
+
+        model_fail_client = _SequenceClient(model_outcomes=[err_503], interaction_outcomes=[])
+        provider_model = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: model_fail_client,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as model_logs:
+            with self.assertRaises(ModelUnavailableError) as model_err:
+                ResearchAgent(provider=provider_model).research("Explain DNS")
+        self.assertEqual(
+            str(model_err.exception),
+            "Unable to verify availability of Gemini model 'gemini-4-hydrogen'.",
+        )
+        self.assertIn("stage=models.get", model_logs.records[0].getMessage())
+        self.assertIn("error_category=upstream_5xx", model_logs.records[0].getMessage())
+
+        create_fail_client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[err_503],
+        )
+        provider_create = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: create_fail_client,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as create_logs:
+            with self.assertRaises(ResearchGenerationError) as create_err:
+                ResearchAgent(provider=provider_create).research("Explain DNS")
+        self.assertEqual(
+            str(create_err.exception),
+            "Gemini API service is temporarily unavailable. Please try again later.",
+        )
+        self.assertIn("stage=interactions.create", create_logs.records[0].getMessage())
+
+    def test_logs_distinguish_timeout_from_upstream_5xx(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-4-hydrogen",
+            gemini_timeout_seconds=15.0,
+            gemini_max_retries=0,
+        )
+        cases = (
+            (httpx2.ReadTimeout("timed out"), "timeout", "none", "Gemini API request timed out after 15s. Please try again."),
+            (
+                GenAiError("gw timeout", raw_response=httpx.Response(status_code=504, text="timeout"), body="timeout"),
+                "timeout",
+                "504",
+                "Gemini API request timed out after 15s. Please try again.",
+            ),
+            (
+                GenAiError("unavailable", raw_response=httpx.Response(status_code=503, text="down"), body="down"),
+                "upstream_5xx",
+                "503",
+                "Gemini API service is temporarily unavailable. Please try again later.",
+            ),
+        )
+        for exc, expected_category, expected_status, expected_message in cases:
+            with self.subTest(expected_category=expected_category, expected_status=expected_status):
+                client = _SequenceClient(
+                    model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+                    interaction_outcomes=[exc],
+                )
+                provider = GeminiResearchProvider(
+                    settings=settings,
+                    client_factory=lambda _k: client,
+                )
+                with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                    with self.assertRaises(ResearchGenerationError) as err_ctx:
+                        ResearchAgent(provider=provider).research("Explain latency")
+
+                self.assertEqual(str(err_ctx.exception), expected_message)
+                msg = log_ctx.records[0].getMessage()
+                self.assertIn(f"error_category={expected_category}", msg)
+                self.assertIn(f"http_status={expected_status}", msg)
+
+    def test_logs_and_errors_never_leak_secrets_tokens_bodies_or_prompts(self) -> None:
+        fake_key = "AIzaSySecretKeyNeverLog987654"
+        fake_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.sig"
+        fake_body = "RAW_PROVIDER_BODY_SECRET_MARKER_999"
+        private_question = "PRIVATE_USER_QUESTION_MARKER_888"
+        private_context = "PRIVATE_USER_CONTEXT_MARKER_777"
+
+        sensitive_raw_msg = (
+            f"Bearer {fake_jwt} failed for key={fake_key} "
+            f"body={fake_body} question={private_question} context={private_context}"
+        )
+        raw_resp = httpx.Response(status_code=502, text=fake_body)
+        exc = GenAiError(sensitive_raw_msg, raw_response=raw_resp, body=fake_body)
+
+        settings = Settings(
+            gemini_api_key=fake_key,
+            gemini_model="gemini-4-hydrogen",
+            gemini_max_retries=0,
+        )
+        client = _SequenceClient(
+            model_outcomes=[SimpleNamespace(name="models/gemini-4-hydrogen")],
+            interaction_outcomes=[exc],
+        )
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: client,
+        )
+        with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+            with self.assertRaises(ResearchGenerationError) as err_ctx:
+                ResearchAgent(provider=provider).research(private_question, context=private_context)
+
+        all_log_text = "\n".join(
+            f"{rec.getMessage()} {rec.exc_text or ''}" for rec in log_ctx.records
+        )
+        for forbidden in (fake_key, fake_jwt, "Bearer ", fake_body, private_question, private_context):
+            self.assertNotIn(forbidden, all_log_text)
+            self.assertNotIn(forbidden, str(err_ctx.exception))
+        self.assertIsNone(log_ctx.records[0].exc_info)
+
+    def test_main_configure_logging_writes_to_stdout_when_root_has_no_handlers(self) -> None:
+        from app.main import _configure_logging
+
+        root_logger = logging.getLogger()
+        with patch.object(root_logger, "handlers", []):
+            with patch("app.main.logging.basicConfig") as mock_basic_config:
+                _configure_logging()
+        mock_basic_config.assert_called_once()
+        kwargs = mock_basic_config.call_args.kwargs
+        self.assertEqual(kwargs.get("level"), logging.INFO)
+        self.assertIs(kwargs.get("stream"), sys.stdout)
 
 
 if __name__ == "__main__":

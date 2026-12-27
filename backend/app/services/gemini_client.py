@@ -1,5 +1,6 @@
 """Google Gen AI SDK client service with timeouts, retries, and strict JSON validation."""
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -10,6 +11,8 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai._gaos.errors.genaierror import GenAiError
 from pydantic import BaseModel, Field, ValidationError
+
+logger = logging.getLogger(__name__)
 
 from app.agents.models import (
     GeminiRateLimitError,
@@ -184,6 +187,58 @@ def _is_transient_exception(exc: BaseException) -> bool:
     return False
 
 
+def _classify_error_category(exc: BaseException, status_code: int | None) -> str:
+    """Map a Gemini SDK/network exception to a safe, fixed diagnostic category."""
+    if status_code in (401, 403):
+        return "auth"
+    if status_code == 429:
+        return "quota_exhausted" if _is_non_retryable_rate_limit(exc) else "rate_limit"
+    if _is_timeout_exception(exc):
+        return "timeout"
+    if status_code == 404:
+        return "not_found"
+    if status_code == 400:
+        return "bad_request"
+    if status_code in (500, 502, 503):
+        return "upstream_5xx"
+    return "unknown"
+
+
+def _log_gemini_failure(
+    *,
+    stage: str,
+    model: str,
+    exc: BaseException,
+    attempt: int,
+    max_attempts: int,
+    elapsed_ms: int,
+    will_retry: bool,
+    retry_delay_s: float | None = None,
+) -> None:
+    """Log Gemini failures using an explicit allowlist of safe diagnostic fields only."""
+    status_code = _extract_status_code(exc)
+    error_category = _classify_error_category(exc, status_code)
+    fields: dict[str, object] = {
+        "event": "gemini_request_failed",
+        "stage": stage,
+        "model": model,
+        "exception_type": type(exc).__name__,
+        "http_status": status_code if status_code is not None else "none",
+        "error_category": error_category,
+        "attempt": attempt,
+        "max_attempts": max_attempts,
+        "elapsed_ms": max(0, int(elapsed_ms)),
+        "will_retry": will_retry,
+    }
+    if will_retry and retry_delay_s is not None:
+        fields["retry_delay_s"] = retry_delay_s
+    message = " ".join(f"{key}={value}" for key, value in fields.items())
+    if will_retry:
+        logger.warning("%s", message)
+    else:
+        logger.error("%s", message)
+
+
 def _strip_json_code_fence(raw_output: str) -> str:
     """Remove optional surrounding ```json ... ``` markdown fences if present."""
     match = _JSON_FENCE_PATTERN.match(raw_output)
@@ -240,20 +295,32 @@ class GeminiResearchProvider:
             },
         )
 
-    def _execute_with_retry(self, operation: Callable[[], Any]) -> Any:
+    def _execute_with_retry(self, operation: Callable[[], Any], *, stage: str = "gemini_call") -> Any:
         """Run an SDK operation with bounded exponential backoff on transient failures."""
         max_attempts = 1 + self._settings.gemini_max_retries
         last_exc: Exception | None = None
 
         for attempt in range(max_attempts):
+            started = time.monotonic()
             try:
                 return operation()
             except Exception as exc:
                 last_exc = exc
+                elapsed_ms = int((time.monotonic() - started) * 1000)
                 should_retry = attempt < (max_attempts - 1) and _is_transient_exception(exc)
+                delay = self._settings.gemini_retry_delay_seconds * (2**attempt)
+                _log_gemini_failure(
+                    stage=stage,
+                    model=self.model,
+                    exc=exc,
+                    attempt=attempt + 1,
+                    max_attempts=max_attempts,
+                    elapsed_ms=elapsed_ms,
+                    will_retry=should_retry,
+                    retry_delay_s=delay if should_retry else None,
+                )
                 if not should_retry:
                     raise
-                delay = self._settings.gemini_retry_delay_seconds * (2**attempt)
                 if delay > 0:
                     self._sleep_fn(delay)
 
@@ -323,7 +390,10 @@ class GeminiResearchProvider:
     def verify_model_availability(self, client: Any) -> None:
         """Verify the configured Gemini model exists and is accessible before requesting generation."""
         try:
-            model_info = self._execute_with_retry(lambda: client.models.get(model=self.model))
+            model_info = self._execute_with_retry(
+                lambda: client.models.get(model=self.model),
+                stage="models.get",
+            )
         except (genai_errors.APIError, GenAiError, Exception) as exc:
             raise self._map_sdk_error(exc, during_model_check=True) from exc
 
@@ -525,7 +595,8 @@ class GeminiResearchProvider:
 
             try:
                 interaction = self._execute_with_retry(
-                    lambda: client.interactions.create(**request_kwargs)
+                    lambda: client.interactions.create(**request_kwargs),
+                    stage="interactions.create",
                 )
             except (genai_errors.APIError, GenAiError, Exception) as exc:
                 raise self._map_sdk_error(exc, during_model_check=False) from exc
