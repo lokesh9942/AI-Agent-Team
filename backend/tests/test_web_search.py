@@ -1,10 +1,12 @@
 """Unit and API tests for Day 9 real web search integration (fully offline with mocks)."""
 
 import json
+import logging
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -39,6 +41,8 @@ from app.services.gemini_client import GeminiResearchProvider  # noqa: E402
 from app.services.web_search import (  # noqa: E402
     TAVILY_SEARCH_ENDPOINT,
     TavilySearchProvider,
+    _default_http_post,
+    _sanitize_search_error,
     is_valid_http_url,
     validate_and_deduplicate_sources,
 )
@@ -358,6 +362,383 @@ class TestWebSearchProvider(unittest.TestCase):
         )
         with self.assertRaises(WebSearchError):
             missing_results_provider.search("missing results key")
+
+    def test_sanitize_search_error_redacts_bearer_punctuation_and_tvly_keys(self) -> None:
+        raw = (
+            "Auth failed Bearer:secretToken123 and bearer=otherToken456 "
+            "and key tvly-AbCdEf_123456-789 and explicit=custom_secret_val"
+        )
+        cleaned = _sanitize_search_error(raw, ("custom_secret_val",))
+        for forbidden in ("secretToken123", "otherToken456", "tvly-AbCdEf_123456-789", "custom_secret_val"):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+    def test_default_http_post_sanitizes_urlerror_reason_without_leaking_secrets(self) -> None:
+        secret_key = "custom-header-secret-999"
+        tvly_key = "tvly-LeakedReasonKey_555"
+        reason_exc = urllib.error.URLError(
+            f"RAW_BODY_SECRET_777 internal.proxy.local:8443 10.24.0.9 "
+            f"/etc/ssl/private/corp-ca.pem https://admin:pass123@proxy.internal/search "
+            f"Bearer:{secret_key} and {tvly_key}"
+        )
+
+        with patch("app.services.web_search.urllib.request.urlopen", side_effect=reason_exc):
+            with self.assertRaises(WebSearchError) as ctx:
+                _default_http_post(
+                    TAVILY_SEARCH_ENDPOINT,
+                    {"query": "test"},
+                    {"authorization": f"Bearer {secret_key}"},
+                    5.0,
+                )
+
+        self.assertIs(ctx.exception.__cause__, reason_exc)
+        err_msg = str(ctx.exception)
+        self.assertEqual(err_msg, "Network error during web search. Please try again later.")
+        for forbidden in (
+            secret_key,
+            tvly_key,
+            "RAW_BODY_SECRET_777",
+            "internal.proxy.local",
+            "10.24.0.9",
+            "/etc/ssl/private/corp-ca.pem",
+            "admin:pass123",
+            "proxy.internal",
+            "Bearer",
+        ):
+            self.assertNotIn(forbidden, err_msg)
+
+    def test_search_with_default_http_post_urlerror_logs_once_and_hides_details(self) -> None:
+        secret_key = "tvly-DefaultPostSecret_444"
+        private_query = "PRIVATE_URLERROR_QUERY_333"
+        raw_url_error = urllib.error.URLError(
+            f"RAW_BODY_SECRET_777 internal.proxy.local:8443 10.24.0.9 "
+            f"/etc/ssl/private/corp-ca.pem https://admin:pass123@proxy.internal/search "
+            f"Bearer:{secret_key} {private_query}"
+        )
+        provider = TavilySearchProvider(
+            settings=Settings(tavily_api_key=secret_key, web_search_timeout_seconds=8.0)
+        )
+
+        with patch("app.services.web_search.urllib.request.urlopen", side_effect=raw_url_error):
+            with self.assertLogs("app.services.web_search", level="INFO") as log_ctx:
+                with self.assertRaises(WebSearchError) as err_ctx:
+                    provider.search(private_query)
+
+        self.assertEqual(len(log_ctx.records), 1)
+        rec = log_ctx.records[0]
+        self.assertEqual(rec.levelno, logging.ERROR)
+        self.assertIsNone(rec.exc_info)
+        self.assertIsInstance(err_ctx.exception.__cause__, WebSearchError)
+        self.assertIs(err_ctx.exception.__cause__.__cause__, raw_url_error)
+        self.assertEqual(
+            str(err_ctx.exception),
+            "Network error during web search. Please try again later.",
+        )
+        msg = rec.getMessage()
+        keys = {pair.split("=", 1)[0] for pair in msg.split()}
+        self.assertEqual(
+            keys,
+            {"event", "provider", "error_category", "http_status", "exception_type", "elapsed_ms"},
+        )
+        self.assertIn("event=web_search_failed", msg)
+        self.assertIn("provider=tavily", msg)
+        self.assertIn("error_category=network_error", msg)
+        self.assertIn("http_status=none", msg)
+        self.assertIn("exception_type=WebSearchError", msg)
+        for forbidden in (
+            secret_key,
+            private_query,
+            "RAW_BODY_SECRET_777",
+            "internal.proxy.local",
+            "10.24.0.9",
+            "/etc/ssl/private/corp-ca.pem",
+            "admin:pass123",
+            "proxy.internal",
+            "Bearer",
+        ):
+            self.assertNotIn(forbidden, msg)
+            self.assertNotIn(forbidden, str(err_ctx.exception))
+
+        timeout_url_error = urllib.error.URLError(TimeoutError("sensitive-timeout.internal:443"))
+        with patch("app.services.web_search.urllib.request.urlopen", side_effect=timeout_url_error):
+            with self.assertLogs("app.services.web_search", level="INFO") as timeout_log_ctx:
+                with self.assertRaises(SearchTimeoutError) as timeout_err_ctx:
+                    provider.search(private_query)
+
+        self.assertEqual(len(timeout_log_ctx.records), 1)
+        self.assertEqual(
+            str(timeout_err_ctx.exception),
+            "Web search timed out after 8.0 seconds.",
+        )
+        self.assertIsInstance(timeout_err_ctx.exception.__cause__, SearchTimeoutError)
+        self.assertIs(timeout_err_ctx.exception.__cause__.__cause__, timeout_url_error)
+        timeout_msg = timeout_log_ctx.records[0].getMessage()
+        self.assertIn("error_category=timeout", timeout_msg)
+        self.assertIn("exception_type=SearchTimeoutError", timeout_msg)
+        self.assertNotIn("sensitive-timeout.internal", timeout_msg)
+        self.assertNotIn("sensitive-timeout.internal", str(timeout_err_ctx.exception))
+
+    def test_search_logs_success_with_allowlisted_fields_and_no_sensitive_data(self) -> None:
+        secret_key = "tvly-SuccessSecretKey_777"
+        private_query = "PRIVATE_USER_QUERY_MARKER_888"
+        source_url = "https://private-source.example.org/secret-article"
+        source_title = "PRIVATE_SOURCE_TITLE_666"
+        source_snippet = "PRIVATE_SOURCE_SNIPPET_555"
+
+        settings = Settings(tavily_api_key=secret_key, web_search_max_results=3)
+        provider = TavilySearchProvider(
+            settings=settings,
+            http_post=lambda _u, _p, _h, _t: (
+                200,
+                json.dumps(
+                    {
+                        "results": [
+                            {"title": source_title, "url": source_url, "content": source_snippet},
+                            {"title": "Second", "url": "https://example.edu/guide", "content": "ok"},
+                        ]
+                    }
+                ),
+            ),
+        )
+        with patch("app.services.web_search.time.monotonic", side_effect=[10.0, 10.245]):
+            with self.assertLogs("app.services.web_search", level="INFO") as log_ctx:
+                sources = provider.search(private_query)
+
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(len(log_ctx.records), 1)
+        rec = log_ctx.records[0]
+        self.assertEqual(rec.levelno, logging.INFO)
+        self.assertIsNone(rec.exc_info)
+        msg = rec.getMessage()
+        self.assertEqual(
+            msg,
+            "event=web_search_succeeded provider=tavily http_status=200 result_count=2 elapsed_ms=245",
+        )
+        for forbidden in (secret_key, private_query, source_url, source_title, source_snippet, "Bearer"):
+            self.assertNotIn(forbidden, msg)
+
+    def test_search_logs_all_failure_categories_once_without_leaking_secrets(self) -> None:
+        secret_key = "tvly-FailSecretKey_999"
+        private_query = "PRIVATE_FAIL_QUERY_888"
+        raw_body = (
+            f"RAW_BODY_SECRET_777 internal.proxy.local:8443 10.0.0.5 /etc/ssl/corp.pem "
+            f"https://user:pass@tavily.internal/search?q={private_query} "
+            f"{secret_key} Bearer fake-bearer-666"
+        )
+        forbidden_markers = (
+            secret_key,
+            private_query,
+            "RAW_BODY_SECRET_777",
+            "internal.proxy.local",
+            "10.0.0.5",
+            "/etc/ssl/corp.pem",
+            "user:pass",
+            "tavily.internal",
+            "fake-bearer-666",
+            "Bearer",
+        )
+
+        cases = (
+            (
+                "missing_api_key",
+                None,
+                None,
+                "missing_api_key",
+                "none",
+                None,
+                MissingSearchAPIKeyError,
+                "TAVILY_API_KEY is not configured. Set TAVILY_API_KEY in .env to enable web search.",
+                False,
+            ),
+            (
+                "socket_timeout",
+                secret_key,
+                lambda *_a: (_ for _ in ()).throw(TimeoutError(raw_body)),
+                "timeout",
+                "none",
+                "TimeoutError",
+                SearchTimeoutError,
+                "Web search timed out after 15.0 seconds.",
+                True,
+            ),
+            (
+                "http_408_timeout",
+                secret_key,
+                lambda *_a: (408, raw_body),
+                "timeout",
+                "408",
+                None,
+                SearchTimeoutError,
+                "Web search provider timed out (HTTP 408).",
+                False,
+            ),
+            (
+                "http_504_timeout",
+                secret_key,
+                lambda *_a: (504, raw_body),
+                "timeout",
+                "504",
+                None,
+                SearchTimeoutError,
+                "Web search provider timed out (HTTP 504).",
+                False,
+            ),
+            (
+                "http_401_auth",
+                secret_key,
+                lambda *_a: (401, raw_body),
+                "auth",
+                "401",
+                None,
+                WebSearchError,
+                "Web search authentication failed (HTTP 401). Verify TAVILY_API_KEY.",
+                False,
+            ),
+            (
+                "http_403_auth",
+                secret_key,
+                lambda *_a: (403, raw_body),
+                "auth",
+                "403",
+                None,
+                WebSearchError,
+                "Web search authentication failed (HTTP 403). Verify TAVILY_API_KEY.",
+                False,
+            ),
+            (
+                "http_429_rate_limit",
+                secret_key,
+                lambda *_a: (429, raw_body),
+                "rate_limit",
+                "429",
+                None,
+                WebSearchError,
+                "Web search rate limit exceeded (HTTP 429). Please try again shortly.",
+                False,
+            ),
+            (
+                "http_500_upstream",
+                secret_key,
+                lambda *_a: (500, raw_body),
+                "upstream_error",
+                "500",
+                None,
+                WebSearchError,
+                "Web search API returned HTTP 500.",
+                False,
+            ),
+            (
+                "invalid_json",
+                secret_key,
+                lambda *_a: (200, f"<html>{raw_body}</html>"),
+                "invalid_json",
+                "200",
+                "JSONDecodeError",
+                WebSearchError,
+                "Web search provider returned invalid JSON.",
+                True,
+            ),
+            (
+                "invalid_response",
+                secret_key,
+                lambda *_a: (200, json.dumps({"bad": raw_body})),
+                "invalid_response",
+                "200",
+                None,
+                WebSearchError,
+                "Web search response is missing a valid 'results' list.",
+                False,
+            ),
+            (
+                "custom_search_timeout_error",
+                secret_key,
+                lambda *_a: (_ for _ in ()).throw(SearchTimeoutError(raw_body)),
+                "timeout",
+                "none",
+                "SearchTimeoutError",
+                SearchTimeoutError,
+                "Web search timed out after 15.0 seconds.",
+                True,
+            ),
+            (
+                "custom_web_search_error",
+                secret_key,
+                lambda *_a: (_ for _ in ()).throw(WebSearchError(raw_body)),
+                "network_error",
+                "none",
+                "WebSearchError",
+                WebSearchError,
+                "Network error during web search. Please try again later.",
+                True,
+            ),
+            (
+                "network_error",
+                secret_key,
+                lambda *_a: (_ for _ in ()).throw(OSError(raw_body)),
+                "network_error",
+                "none",
+                "OSError",
+                WebSearchError,
+                "Network error during web search. Please try again later.",
+                True,
+            ),
+            (
+                "unknown_error",
+                secret_key,
+                lambda *_a: (_ for _ in ()).throw(RuntimeError(raw_body)),
+                "unknown",
+                "none",
+                "RuntimeError",
+                WebSearchError,
+                "Unexpected web search failure. Please try again later.",
+                True,
+            ),
+        )
+
+        for (
+            label,
+            api_key,
+            http_post,
+            expected_cat,
+            expected_status,
+            expected_exc_type,
+            exc_cls,
+            expected_msg,
+            expect_cause,
+        ) in cases:
+            with self.subTest(case=label):
+                provider = TavilySearchProvider(
+                    settings=Settings(tavily_api_key=api_key),
+                    http_post=http_post,
+                )
+                with self.assertLogs("app.services.web_search", level="INFO") as log_ctx:
+                    with self.assertRaises(exc_cls) as err_ctx:
+                        provider.search(private_query)
+
+                self.assertEqual(str(err_ctx.exception), expected_msg)
+                if expect_cause:
+                    self.assertIsNotNone(err_ctx.exception.__cause__)
+                self.assertEqual(len(log_ctx.records), 1)
+                rec = log_ctx.records[0]
+                self.assertEqual(rec.levelno, logging.ERROR)
+                self.assertIsNone(rec.exc_info)
+                msg = rec.getMessage()
+                keys = {pair.split("=", 1)[0] for pair in msg.split()}
+                expected_keys = {"event", "provider", "error_category", "http_status", "elapsed_ms"}
+                if expected_exc_type is not None:
+                    expected_keys.add("exception_type")
+                self.assertEqual(keys, expected_keys)
+                self.assertIn("event=web_search_failed", msg)
+                self.assertIn("provider=tavily", msg)
+                self.assertIn(f"error_category={expected_cat}", msg)
+                self.assertIn(f"http_status={expected_status}", msg)
+                if label == "missing_api_key":
+                    self.assertIn("elapsed_ms=0", msg)
+                if expected_exc_type is not None:
+                    self.assertIn(f"exception_type={expected_exc_type}", msg)
+                for forbidden in forbidden_markers:
+                    self.assertNotIn(forbidden, msg)
+                    self.assertNotIn(forbidden, str(err_ctx.exception))
 
 
 class TestResearchAgentWithWebSearch(unittest.TestCase):
@@ -708,6 +1089,162 @@ class TestWebSearchAPIEndpoints(unittest.TestCase):
         self.assertEqual(fail_data["execution_status"], "failed")
         self.assertEqual(fail_data["error_stage"], "research")
         self.assertEqual(fail_data["error_code"], "search_timeout")
+
+    def test_api_workflow_stream_and_conversation_hide_sensitive_tavily_details(self) -> None:
+        secret_key = "tvly-ApiLeakSecret_123"
+        bearer_token = "api-bearer-secret-456"
+        sensitive_payload = (
+            f"RAW_BODY_SECRET_777 internal.proxy.local:8443 10.24.0.9 "
+            f"/etc/ssl/private/corp-ca.pem https://admin:pass123@proxy.internal/search "
+            f"{secret_key} Bearer:{bearer_token}"
+        )
+        forbidden_markers = (
+            secret_key,
+            bearer_token,
+            "RAW_BODY_SECRET_777",
+            "internal.proxy.local",
+            "10.24.0.9",
+            "/etc/ssl/private/corp-ca.pem",
+            "admin:pass123",
+            "proxy.internal",
+            "Bearer",
+        )
+        fake_client = _FakeGenAIClient(output_text=_valid_gemini_json())
+        settings = Settings(gemini_api_key="AIzaFakeKey123", tavily_api_key=secret_key)
+
+        cases = (
+            (
+                "urlerror",
+                TavilySearchProvider(settings=settings),
+                urllib.error.URLError(sensitive_payload),
+                True,
+                502,
+                "web_search_failed",
+                "Network error during web search. Please try again later.",
+            ),
+            (
+                "oserror",
+                TavilySearchProvider(
+                    settings=settings,
+                    http_post=lambda *_a: (_ for _ in ()).throw(OSError(sensitive_payload)),
+                ),
+                None,
+                False,
+                502,
+                "web_search_failed",
+                "Network error during web search. Please try again later.",
+            ),
+            (
+                "runtime_error",
+                TavilySearchProvider(
+                    settings=settings,
+                    http_post=lambda *_a: (_ for _ in ()).throw(RuntimeError(sensitive_payload)),
+                ),
+                None,
+                False,
+                502,
+                "web_search_failed",
+                "Unexpected web search failure. Please try again later.",
+            ),
+            (
+                "custom_search_timeout_error",
+                TavilySearchProvider(
+                    settings=settings,
+                    http_post=lambda *_a: (_ for _ in ()).throw(SearchTimeoutError(sensitive_payload)),
+                ),
+                None,
+                False,
+                504,
+                "search_timeout",
+                "Web search timed out after 15.0 seconds.",
+            ),
+            (
+                "custom_web_search_error",
+                TavilySearchProvider(
+                    settings=settings,
+                    http_post=lambda *_a: (_ for _ in ()).throw(WebSearchError(sensitive_payload)),
+                ),
+                None,
+                False,
+                502,
+                "web_search_failed",
+                "Network error during web search. Please try again later.",
+            ),
+        )
+
+        for (
+            label,
+            search_provider,
+            urlopen_exc,
+            use_urlopen_patch,
+            expected_research_status,
+            expected_error_code,
+            expected_msg,
+        ) in cases:
+            with self.subTest(case=label):
+                agent = ResearchAgent(
+                    provider=GeminiResearchProvider(
+                        settings=settings, client_factory=lambda _k: fake_client
+                    ),
+                    settings=settings,
+                    search_provider=search_provider,
+                )
+                orchestrator = MultiAgentOrchestrator(research_agent=agent)
+                app.dependency_overrides[get_research_agent] = lambda a=agent: a
+                app.dependency_overrides[get_orchestrator] = lambda o=orchestrator: o
+
+                conv_resp = self.client.post("/conversations", json={"title": f"Leak test {label}"})
+                self.assertEqual(conv_resp.status_code, 201)
+                conversation_id = conv_resp.json()["id"]
+
+                urlopen_ctx = (
+                    patch("app.services.web_search.urllib.request.urlopen", side_effect=urlopen_exc)
+                    if use_urlopen_patch
+                    else patch("app.services.web_search.urllib.request.urlopen", side_effect=AssertionError("unexpected urlopen"))
+                )
+                with urlopen_ctx:
+                    research_resp = self.client.post(
+                        "/research",
+                        json={"question": "How does photosynthesis work?", "use_web_search": True},
+                    )
+                    workflow_resp = self.client.post(
+                        "/workflow",
+                        json={
+                            "question": "How does photosynthesis work?",
+                            "workflow_type": WorkflowType.RESEARCH_ONLY.value,
+                            "use_web_search": True,
+                        },
+                    )
+                    stream_resp = self.client.post(
+                        "/workflow/stream",
+                        json={
+                            "question": "How does photosynthesis work?",
+                            "workflow_type": WorkflowType.RESEARCH_ONLY.value,
+                            "use_web_search": True,
+                            "conversation_id": conversation_id,
+                        },
+                    )
+
+                self.assertEqual(research_resp.status_code, expected_research_status)
+                self.assertEqual(research_resp.json()["detail"], expected_msg)
+
+                self.assertEqual(workflow_resp.status_code, 200)
+                wf_data = workflow_resp.json()
+                self.assertEqual(wf_data["execution_status"], "failed")
+                self.assertEqual(wf_data["error_code"], expected_error_code)
+                self.assertEqual(wf_data["error"], expected_msg)
+
+                self.assertEqual(stream_resp.status_code, 200)
+                self.assertIn(expected_msg, stream_resp.text)
+
+                conv_detail_resp = self.client.get(f"/conversations/{conversation_id}")
+                self.assertEqual(conv_detail_resp.status_code, 200)
+                conv_body = json.dumps(conv_detail_resp.json())
+                self.assertIn(expected_msg, conv_body)
+
+                for surface in (research_resp.text, workflow_resp.text, stream_resp.text, conv_body):
+                    for forbidden in forbidden_markers:
+                        self.assertNotIn(forbidden, surface)
 
 
 if __name__ == "__main__":

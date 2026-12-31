@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +26,10 @@ MAX_SNIPPET_LENGTH = 500
 
 HttpPostCallable = Callable[[str, dict[str, Any], dict[str, str], float], tuple[int, str]]
 
+logger = logging.getLogger(__name__)
+_TAVILY_KEY_PATTERN = re.compile(r"tvly-[0-9A-Za-z_-]{4,}")
+_BEARER_TOKEN_PATTERN = re.compile(r"(bearer[\s:=]+)\S+", re.IGNORECASE)
+
 
 def _sanitize_search_error(text: str, secret_values: tuple[str | None, ...] = ()) -> str:
     """Remove any API keys or bearer tokens before surfacing an error message."""
@@ -30,23 +37,47 @@ def _sanitize_search_error(text: str, secret_values: tuple[str | None, ...] = ()
     for secret in secret_values:
         if secret and len(secret) >= 4:
             cleaned = cleaned.replace(secret, "[REDACTED]")
-    lowered = cleaned.lower()
-    if "bearer " in lowered:
-        parts = cleaned.split()
-        redacted_parts: list[str] = []
-        skip_next = False
-        for part in parts:
-            if skip_next:
-                redacted_parts.append("[REDACTED]")
-                skip_next = False
-                continue
-            if part.lower() == "bearer":
-                redacted_parts.append(part)
-                skip_next = True
-            else:
-                redacted_parts.append(part)
-        cleaned = " ".join(redacted_parts)
+    cleaned = _TAVILY_KEY_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _BEARER_TOKEN_PATTERN.sub(r"\1[REDACTED]", cleaned)
     return cleaned or "Unexpected web search error."
+
+
+def _log_web_search_success(
+    *,
+    provider: str,
+    http_status: int,
+    result_count: int,
+    elapsed_ms: int,
+) -> None:
+    """Log successful web searches using fixed allowlisted fields only."""
+    logger.info(
+        "event=web_search_succeeded provider=%s http_status=%d result_count=%d elapsed_ms=%d",
+        provider,
+        http_status,
+        result_count,
+        max(0, int(elapsed_ms)),
+    )
+
+
+def _log_web_search_failure(
+    *,
+    provider: str,
+    error_category: str,
+    http_status: int | None,
+    elapsed_ms: int,
+    exc: BaseException | None = None,
+) -> None:
+    """Log failed web searches using fixed allowlisted fields only."""
+    fields: dict[str, object] = {
+        "event": "web_search_failed",
+        "provider": provider,
+        "error_category": error_category,
+        "http_status": http_status if http_status is not None else "none",
+    }
+    if exc is not None:
+        fields["exception_type"] = type(exc).__name__
+    fields["elapsed_ms"] = max(0, int(elapsed_ms))
+    logger.error("%s", " ".join(f"{key}={value}" for key, value in fields.items()))
 
 
 def is_valid_http_url(raw_url: Any) -> bool:
@@ -206,7 +237,7 @@ def _default_http_post(
             raise SearchTimeoutError(
                 f"Web search timed out after {timeout_seconds} seconds."
             ) from exc
-        raise WebSearchError(f"Network error during web search: {exc.reason}") from exc
+        raise WebSearchError("Network error during web search. Please try again later.") from exc
 
 
 class TavilySearchProvider:
@@ -237,6 +268,12 @@ class TavilySearchProvider:
         settings = self._get_settings()
 
         if not settings.has_search_api_key:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="missing_api_key",
+                http_status=None,
+                elapsed_ms=0,
+            )
             raise MissingSearchAPIKeyError(
                 "TAVILY_API_KEY is not configured. Set TAVILY_API_KEY in .env to enable web search."
             )
@@ -261,6 +298,7 @@ class TavilySearchProvider:
             "include_raw_content": False,
         }
 
+        started = time.monotonic()
         try:
             status_code, response_text = self._http_post(
                 self.endpoint_url,
@@ -268,44 +306,127 @@ class TavilySearchProvider:
                 headers,
                 settings.web_search_timeout_seconds,
             )
-        except (SearchTimeoutError, WebSearchError):
-            raise
+        except SearchTimeoutError as exc:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="timeout",
+                http_status=None,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                exc=exc,
+            )
+            raise SearchTimeoutError(
+                f"Web search timed out after {settings.web_search_timeout_seconds} seconds."
+            ) from exc
+        except WebSearchError as exc:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="network_error",
+                http_status=None,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                exc=exc,
+            )
+            raise WebSearchError("Network error during web search. Please try again later.") from exc
         except (TimeoutError, socket.timeout) as exc:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="timeout",
+                http_status=None,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                exc=exc,
+            )
             raise SearchTimeoutError(
                 f"Web search timed out after {settings.web_search_timeout_seconds} seconds."
             ) from exc
         except OSError as exc:
-            safe_msg = _sanitize_search_error(str(exc), (settings.tavily_api_key,))
-            raise WebSearchError(f"Network error during web search: {safe_msg}") from exc
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="network_error",
+                http_status=None,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                exc=exc,
+            )
+            raise WebSearchError("Network error during web search. Please try again later.") from exc
         except Exception as exc:
-            safe_msg = _sanitize_search_error(str(exc), (settings.tavily_api_key,))
-            raise WebSearchError(f"Unexpected web search failure: {safe_msg}") from exc
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="unknown",
+                http_status=None,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+                exc=exc,
+            )
+            raise WebSearchError("Unexpected web search failure. Please try again later.") from exc
+
+        elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
 
         if status_code in (408, 504):
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="timeout",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise SearchTimeoutError(f"Web search provider timed out (HTTP {status_code}).")
         if status_code in (401, 403):
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="auth",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise WebSearchError(
                 f"Web search authentication failed (HTTP {status_code}). Verify TAVILY_API_KEY."
             )
         if status_code == 429:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="rate_limit",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise WebSearchError(
                 "Web search rate limit exceeded (HTTP 429). Please try again shortly."
             )
         if status_code < 200 or status_code >= 300:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="upstream_error",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise WebSearchError(f"Web search API returned HTTP {status_code}.")
 
         try:
             parsed = json.loads(response_text)
         except (json.JSONDecodeError, TypeError) as exc:
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="invalid_json",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+                exc=exc,
+            )
             raise WebSearchError("Web search provider returned invalid JSON.") from exc
 
         if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+            _log_web_search_failure(
+                provider=self.provider_name,
+                error_category="invalid_response",
+                http_status=status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise WebSearchError(
                 "Web search response is missing a valid 'results' list."
             )
 
-        return validate_and_deduplicate_sources(
+        sources = validate_and_deduplicate_sources(
             parsed["results"],
             provider=self.provider_name,
             max_results=effective_max_results,
         )
+        _log_web_search_success(
+            provider=self.provider_name,
+            http_status=status_code,
+            result_count=len(sources),
+            elapsed_ms=elapsed_ms,
+        )
+        return sources
