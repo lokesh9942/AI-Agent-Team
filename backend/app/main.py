@@ -5,8 +5,10 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api import (
     conversations_router,
@@ -33,6 +35,74 @@ def _configure_logging() -> None:
 
 _configure_logging()
 
+logger = logging.getLogger(__name__)
+_INTERNAL_ERROR_DETAIL = "Internal server error."
+_SAFE_ERROR_LOGGED_KEY = "_safe_error_logged"
+
+
+def _safe_route_template(scope: Scope) -> str | None:
+    """Return the matched route template only; omit raw paths to avoid logging IDs or secrets."""
+    route = scope.get("route")
+    template = getattr(route, "path", None)
+    if not isinstance(template, str):
+        return None
+    cleaned = "".join(ch for ch in template if 32 <= ord(ch) < 127).strip()
+    return cleaned or None
+
+
+def _log_unhandled_exception(*, layer: str, scope: Scope, exc: BaseException) -> None:
+    """Log unexpected errors once using an allowlist of non-sensitive fields only."""
+    if scope.get(_SAFE_ERROR_LOGGED_KEY):
+        return
+    scope[_SAFE_ERROR_LOGGED_KEY] = True
+
+    fields: dict[str, object] = {
+        "event": "unhandled_exception",
+        "layer": layer,
+        "exception_type": type(exc).__name__,
+        "http_status": 500,
+    }
+    raw_method = scope.get("method")
+    if isinstance(raw_method, str) and raw_method.isalpha():
+        fields["method"] = raw_method.upper()
+    route_template = _safe_route_template(scope)
+    if route_template is not None:
+        fields["path"] = route_template
+    logger.error("%s", " ".join(f"{key}={value}" for key, value in fields.items()))
+
+
+class SafeErrorMiddleware:
+    """Catch unhandled HTTP exceptions inside CORSMiddleware and return safe JSON 500 responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def wrapped_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, wrapped_send)
+        except Exception as exc:
+            if response_started:
+                _log_unhandled_exception(layer="app_after_start", scope=scope, exc=exc)
+                raise
+            _log_unhandled_exception(layer="app", scope=scope, exc=exc)
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": _INTERNAL_ERROR_DETAIL},
+            )
+            await response(scope, receive, send)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -48,6 +118,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Register SafeErrorMiddleware before CORSMiddleware so CORS wraps error responses (Starlette prepends).
+app.add_middleware(SafeErrorMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(get_settings().cors_origins),
@@ -61,6 +134,13 @@ app.add_middleware(
         "X-RateLimit-Reset",
     ],
 )
+
+
+@app.exception_handler(Exception)
+async def outer_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Last-resort JSON 500 fallback only for errors escaping inner SafeErrorMiddleware."""
+    _log_unhandled_exception(layer="outer", scope=request.scope, exc=exc)
+    return JSONResponse(status_code=500, content={"detail": _INTERNAL_ERROR_DETAIL})
 
 app.include_router(health_router)
 app.include_router(plan_router)

@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
@@ -40,6 +41,7 @@ from app.db import HistoryRepository, get_db_session, get_session_factory
 
 router = APIRouter(tags=["Workflow"])
 
+logger = logging.getLogger(__name__)
 SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 
 
@@ -725,7 +727,11 @@ async def stream_multi_agent_workflow(
                     "detail": str(exc.detail),
                 }
             )
-        except Exception:
+        except Exception as exc:
+            logger.error(
+                "event=workflow_stream_failed exception_type=%s http_status=500",
+                type(exc).__name__,
+            )
             push_event(
                 {
                     "type": "error",
