@@ -30,7 +30,7 @@ from app.api.dependencies import (  # noqa: E402
     get_current_user,
     get_history_repository,
 )
-from app.api.workflow import get_orchestrator  # noqa: E402
+from app.api.workflow import SSE_KEEPALIVE_INTERVAL_SECONDS, get_orchestrator  # noqa: E402
 from app.core import AuthenticatedUser, RateLimitDecision  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.db import DatabaseError, get_db_session, get_session_factory, reset_database_cache  # noqa: E402
@@ -506,6 +506,182 @@ class TestWorkflowStreamingAPI(unittest.TestCase):
             self.assertEqual(payload["execution_status"], "completed_with_recovery")
             self.assertTrue(payload["recovery_actions"])
             self.assertEqual(payload["study_notes"]["title"], "Initial Valid Draft")
+
+    def test_default_keepalive_interval_is_fifteen_seconds(self) -> None:
+        self.assertEqual(SSE_KEEPALIVE_INTERVAL_SECONDS, 15.0)
+
+    def test_stream_emits_keepalive_while_waiting_and_continues_normal_events(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        class _SlowResearchProvider:
+            def generate_research(self, question: str, context: str = "") -> ResearchReport:
+                started.set()
+                release.wait(timeout=3.0)
+                return _MockResearchProvider().generate_research(question, context=context)
+
+        app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+            research_agent=ResearchAgent(provider=_SlowResearchProvider())
+        )
+
+        with (
+            patch("app.api.workflow.SSE_KEEPALIVE_INTERVAL_SECONDS", 0.04),
+            TestClient(app) as client,
+        ):
+            lines: list[str] = []
+            keepalive_seen_before_research_done = False
+            with client.stream(
+                "POST",
+                "/workflow/stream",
+                json={
+                    "question": "Explain SQLite transactions thoroughly",
+                    "use_web_search": False,
+                    "save_to_history": False,
+                },
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("text/event-stream", response.headers.get("content-type", ""))
+                for line in response.iter_lines():
+                    lines.append(line)
+                    if line == ": keepalive":
+                        keepalive_seen_before_research_done = True
+                        release.set()
+
+            self.assertTrue(started.is_set())
+            self.assertTrue(release.is_set())
+            self.assertTrue(keepalive_seen_before_research_done)
+            self.assertIn(": keepalive", lines)
+
+            raw_body = "\n".join(lines)
+            blocks = [block.strip() for block in raw_body.split("\n\n") if block.strip()]
+            keepalive_idx = blocks.index(": keepalive")
+            events = _parse_sse_events(raw_body)
+            stage_transitions = [
+                (evt["stage"], evt["status"])
+                for evt in events
+                if evt.get("type") == "stage"
+            ]
+            self.assertEqual(
+                stage_transitions,
+                [
+                    ("team_manager", "running"),
+                    ("team_manager", "completed"),
+                    ("research", "running"),
+                    ("research", "completed"),
+                    ("writer", "running"),
+                    ("writer", "completed"),
+                    ("reviewer", "running"),
+                    ("reviewer", "completed"),
+                ],
+            )
+            self.assertTrue(any(evt.get("type") == "plan" for evt in events))
+            result_events = [evt for evt in events if evt.get("type") == "result"]
+            self.assertEqual(len(result_events), 1)
+            payload = result_events[0]["payload"]
+            assert isinstance(payload, dict)
+            self.assertEqual(payload["execution_status"], "completed")
+
+            research_done_idx = next(
+                idx
+                for idx, block in enumerate(blocks)
+                if block.startswith("data:")
+                and json.loads(block[5:].strip()).get("stage") == "research"
+                and json.loads(block[5:].strip()).get("status") == "completed"
+            )
+            self.assertLess(keepalive_idx, research_done_idx)
+
+    def test_stream_emits_multiple_keepalives_and_preserves_error_event(self) -> None:
+        release = threading.Event()
+
+        class _SlowResearchProvider:
+            def generate_research(self, question: str, context: str = "") -> ResearchReport:
+                release.wait(timeout=3.0)
+                return _MockResearchProvider().generate_research(question, context=context)
+
+        app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+            research_agent=ResearchAgent(provider=_SlowResearchProvider())
+        )
+        app.dependency_overrides[get_history_repository] = lambda: _FailingPersistRepo()
+
+        with (
+            patch("app.api.workflow.SSE_KEEPALIVE_INTERVAL_SECONDS", 0.03),
+            TestClient(app) as client,
+        ):
+            lines: list[str] = []
+            keepalive_count = 0
+            with client.stream(
+                "POST",
+                "/workflow/stream",
+                json={
+                    "question": "Find facts about SQLite transactions",
+                    "workflow_type": "research_only",
+                    "save_to_history": True,
+                },
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                for line in response.iter_lines():
+                    lines.append(line)
+                    if line == ": keepalive":
+                        keepalive_count += 1
+                        if keepalive_count >= 3:
+                            release.set()
+
+            self.assertGreaterEqual(keepalive_count, 3)
+            events = _parse_sse_events("\n".join(lines))
+            self.assertFalse(any(evt.get("type") == "result" for evt in events))
+            err_evt = next(evt for evt in events if evt.get("type") == "error")
+            self.assertEqual(err_evt["status_code"], 500)
+
+    def test_stream_disconnect_after_keepalive_skips_db_persistence(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        class _SlowResearchProvider:
+            def generate_research(self, question: str, context: str = "") -> ResearchReport:
+                started.set()
+                release.wait(timeout=3.0)
+                try:
+                    return _MockResearchProvider().generate_research(question, context=context)
+                finally:
+                    finished.set()
+
+        app.dependency_overrides[get_orchestrator] = lambda: MultiAgentOrchestrator(
+            research_agent=ResearchAgent(provider=_SlowResearchProvider())
+        )
+
+        with (
+            patch("app.api.workflow.SSE_KEEPALIVE_INTERVAL_SECONDS", 0.03),
+            TestClient(app) as client,
+        ):
+            conv = client.post("/conversations", json={"title": "Keepalive Disconnect"}).json()
+            conv_id = conv["id"]
+
+            saw_keepalive = False
+            with client.stream(
+                "POST",
+                "/workflow/stream",
+                json={
+                    "question": "Find facts about SSE disconnect after keepalive",
+                    "workflow_type": "research_only",
+                    "conversation_id": conv_id,
+                    "save_to_history": True,
+                },
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                for line in response.iter_lines():
+                    if line == ": keepalive":
+                        saw_keepalive = True
+                        break
+
+            self.assertTrue(started.is_set())
+            self.assertTrue(saw_keepalive)
+            release.set()
+            self.assertTrue(finished.wait(timeout=2.0))
+            threading.Event().wait(0.05)
+
+            msgs = client.get(f"/conversations/{conv_id}/messages").json()["messages"]
+            self.assertEqual(msgs, [])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Google Gen AI SDK client service with timeouts, retries, and strict JSON validation."""
 
+import inspect
 import logging
+import random
 import re
 import time
 from collections.abc import Callable
@@ -45,6 +47,10 @@ RESEARCH_SYSTEM_INSTRUCTION = (
 )
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_MAX_TOTAL_BUDGET_SECONDS = 90.0
+_TOTAL_BUDGET_MULTIPLIER = 1.5
+_INTERACTION_MIN_RETRY_FRACTION = 0.75
+_MODEL_CHECK_MIN_RETRY_SECONDS = 5.0
 _INVALID_PLACEHOLDERS: frozenset[str] = frozenset({"n/a", "na", "none", "null", "todo", "tbd", "unknown"})
 _JSON_FENCE_PATTERN = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _KEY_SCRUB_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -204,6 +210,24 @@ def _classify_error_category(exc: BaseException, status_code: int | None) -> str
     return "unknown"
 
 
+def _compute_total_budget_seconds(per_call_timeout: float) -> float:
+    """Compute a shared per-request deadline budget across model check and generation."""
+    return max(
+        per_call_timeout,
+        min(per_call_timeout * _TOTAL_BUDGET_MULTIPLIER, _MAX_TOTAL_BUDGET_SECONDS),
+    )
+
+
+def _default_equal_jitter(base_delay: float) -> float:
+    """Apply 50%-100% equal jitter so retries spread out without exceeding base_delay."""
+    if base_delay <= 0:
+        return 0.0
+    sampled = random.uniform(base_delay * 0.5, base_delay)
+    if base_delay >= 0.01:
+        return round(sampled, 3)
+    return sampled
+
+
 def _log_gemini_failure(
     *,
     stage: str,
@@ -214,6 +238,7 @@ def _log_gemini_failure(
     elapsed_ms: int,
     will_retry: bool,
     retry_delay_s: float | None = None,
+    skip_reason: str | None = None,
 ) -> None:
     """Log Gemini failures using an explicit allowlist of safe diagnostic fields only."""
     status_code = _extract_status_code(exc)
@@ -232,6 +257,8 @@ def _log_gemini_failure(
     }
     if will_retry and retry_delay_s is not None:
         fields["retry_delay_s"] = retry_delay_s
+    if skip_reason is not None:
+        fields["skip_reason"] = skip_reason
     message = " ".join(f"{key}={value}" for key, value in fields.items())
     if will_retry:
         logger.warning("%s", message)
@@ -309,10 +336,19 @@ class GeminiResearchProvider:
         settings: Settings | None = None,
         client_factory: Callable[[str], Any] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        jitter_fn: Callable[[float], float] | None = None,
     ) -> None:
         self._settings = settings if settings is not None else get_settings()
         self._client_factory = client_factory
         self._sleep_fn = sleep_fn or time.sleep
+        self._jitter_fn = jitter_fn or _default_equal_jitter
+
+    def _apply_jitter(self, base_delay: float) -> float:
+        """Apply bounded jitter in [0, base_delay] using the configured jitter function."""
+        if base_delay <= 0:
+            return 0.0
+        jittered = float(self._jitter_fn(base_delay))
+        return max(0.0, min(base_delay, jittered))
 
     @property
     def model(self) -> str:
@@ -337,20 +373,56 @@ class GeminiResearchProvider:
             },
         )
 
-    def _execute_with_retry(self, operation: Callable[[], Any], *, stage: str = "gemini_call") -> Any:
-        """Run an SDK operation with bounded exponential backoff on transient failures."""
+    def _execute_with_retry(
+        self,
+        operation: Callable[[float], Any],
+        *,
+        stage: str = "gemini_call",
+        deadline: float | None = None,
+        min_retry_budget: float = 0.0,
+    ) -> Any:
+        """Run an SDK operation with bounded jittered backoff under a shared wall-clock deadline."""
         max_attempts = 1 + self._settings.gemini_max_retries
         last_exc: Exception | None = None
 
         for attempt in range(max_attempts):
             started = time.monotonic()
+            if deadline is not None:
+                remaining = deadline - started
+                if remaining <= 0:
+                    timeout_exc = TimeoutError("Gemini request deadline exhausted.")
+                    _log_gemini_failure(
+                        stage=stage,
+                        model=self.model,
+                        exc=timeout_exc,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        elapsed_ms=0,
+                        will_retry=False,
+                        skip_reason="deadline_exhausted",
+                    )
+                    raise timeout_exc
+                attempt_timeout_s = min(self._settings.gemini_timeout_seconds, remaining)
+            else:
+                attempt_timeout_s = self._settings.gemini_timeout_seconds
+
             try:
-                result = operation()
+                result = operation(attempt_timeout_s)
             except Exception as exc:
                 last_exc = exc
-                elapsed_ms = int((time.monotonic() - started) * 1000)
+                finished = time.monotonic()
+                elapsed_ms = int((finished - started) * 1000)
                 should_retry = attempt < (max_attempts - 1) and _is_transient_exception(exc)
-                delay = self._settings.gemini_retry_delay_seconds * (2**attempt)
+                skip_reason: str | None = None
+                delay = 0.0
+                if should_retry:
+                    base_delay = self._settings.gemini_retry_delay_seconds * (2**attempt)
+                    delay = self._apply_jitter(base_delay)
+                    if deadline is not None:
+                        remaining_after_sleep = deadline - finished - delay
+                        if remaining_after_sleep < min_retry_budget:
+                            should_retry = False
+                            skip_reason = "deadline_exhausted"
                 _log_gemini_failure(
                     stage=stage,
                     model=self.model,
@@ -360,6 +432,7 @@ class GeminiResearchProvider:
                     elapsed_ms=elapsed_ms,
                     will_retry=should_retry,
                     retry_delay_s=delay if should_retry else None,
+                    skip_reason=skip_reason,
                 )
                 if not should_retry:
                     raise
@@ -439,12 +512,32 @@ class GeminiResearchProvider:
             "Gemini API request failed while generating the research report."
         )
 
-    def verify_model_availability(self, client: Any) -> None:
+    def verify_model_availability(self, client: Any, *, deadline: float | None = None) -> None:
         """Verify the configured Gemini model exists and is accessible before requesting generation."""
+        def _invoke_model_get(attempt_timeout_s: float) -> Any:
+            timeout_ms = max(1, int(round(attempt_timeout_s * 1000)))
+            model_get_fn = client.models.get
+            if "config" in inspect.signature(model_get_fn).parameters:
+                return model_get_fn(
+                    model=self.model,
+                    config={
+                        "http_options": {
+                            "timeout": timeout_ms,
+                            "retry_options": {"attempts": 1},
+                        }
+                    },
+                )
+            return model_get_fn(model=self.model)
+
         try:
             model_info = self._execute_with_retry(
-                lambda: client.models.get(model=self.model),
+                _invoke_model_get,
                 stage="models.get",
+                deadline=deadline,
+                min_retry_budget=min(
+                    self._settings.gemini_timeout_seconds,
+                    _MODEL_CHECK_MIN_RETRY_SECONDS,
+                ),
             )
         except (genai_errors.APIError, GenAiError, Exception) as exc:
             raise self._map_sdk_error(exc, during_model_check=True) from exc
@@ -621,8 +714,11 @@ class GeminiResearchProvider:
     ) -> ResearchReport:
         """Verify model availability, call Gemini Interactions API with retries, and validate JSON."""
         client = self._build_client()
+        deadline = time.monotonic() + _compute_total_budget_seconds(
+            self._settings.gemini_timeout_seconds
+        )
         try:
-            self.verify_model_availability(client)
+            self.verify_model_availability(client, deadline=deadline)
 
             request_kwargs: dict[str, Any] = {
                 "model": self.model,
@@ -642,13 +738,19 @@ class GeminiResearchProvider:
                     "mime_type": "application/json",
                     "schema": ResearchReportSchema.model_json_schema(),
                 },
-                "timeout": self._settings.gemini_timeout_seconds,
             }
 
             try:
                 interaction = self._execute_with_retry(
-                    lambda: client.interactions.create(**request_kwargs),
+                    lambda attempt_timeout_s: client.interactions.create(
+                        **request_kwargs,
+                        timeout=attempt_timeout_s,
+                    ),
                     stage="interactions.create",
+                    deadline=deadline,
+                    min_retry_budget=(
+                        self._settings.gemini_timeout_seconds * _INTERACTION_MIN_RETRY_FRACTION
+                    ),
                 )
             except (genai_errors.APIError, GenAiError, Exception) as exc:
                 raise self._map_sdk_error(exc, during_model_check=False) from exc

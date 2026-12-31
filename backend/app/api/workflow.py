@@ -40,6 +40,8 @@ from app.db import HistoryRepository, get_db_session, get_session_factory
 
 router = APIRouter(tags=["Workflow"])
 
+SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
+
 
 def get_orchestrator() -> MultiAgentOrchestrator:
     """Provide a MultiAgentOrchestrator configured from current environment settings."""
@@ -744,7 +746,16 @@ async def stream_multi_agent_workflow(
     async def event_stream() -> AsyncIterator[str]:
         try:
             while True:
-                item = await queue.get()
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(),
+                        timeout=SSE_KEEPALIVE_INTERVAL_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    if disconnected.is_set():
+                        break
+                    yield ": keepalive\n\n"
+                    continue
                 if item is None:
                     break
                 yield f"data: {json.dumps(item)}\n\n"

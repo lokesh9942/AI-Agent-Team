@@ -61,9 +61,11 @@ class _SequenceModelsAPI:
     def __init__(self, outcomes: list[Any]) -> None:
         self._outcomes = list(outcomes)
         self.calls = 0
+        self.configs: list[Any] = []
 
     def get(self, *, model: str, config: Any = None) -> Any:
         self.calls += 1
+        self.configs.append(config)
         outcome = self._outcomes.pop(0) if self._outcomes else SimpleNamespace(name=f"models/{model}")
         if isinstance(outcome, Exception):
             raise outcome
@@ -159,6 +161,7 @@ class TestGeminiDay8Integration(unittest.TestCase):
             settings=settings,
             client_factory=lambda _key: fake_client,
             sleep_fn=sleep_calls.append,
+            jitter_fn=lambda base: base,
         )
 
         report = ResearchAgent(provider=provider).research("How do neural networks learn?")
@@ -223,6 +226,7 @@ class TestGeminiDay8Integration(unittest.TestCase):
             settings=settings,
             client_factory=lambda _key: timeout_client,
             sleep_fn=sleep_calls.append,
+            jitter_fn=lambda base: base,
         )
         with self.assertRaises(ResearchGenerationError) as timeout_ctx:
             ResearchAgent(provider=provider_timeout).research("Explain backpropagation")
@@ -245,6 +249,7 @@ class TestGeminiDay8Integration(unittest.TestCase):
             settings=settings,
             client_factory=lambda _key: rate_client,
             sleep_fn=burst_sleeps.append,
+            jitter_fn=lambda base: base,
         )
         with self.assertRaises(GeminiRateLimitError) as rate_ctx:
             ResearchAgent(provider=provider_429).research("Explain backpropagation")
@@ -453,6 +458,7 @@ class TestGeminiDay8Integration(unittest.TestCase):
                 settings=settings,
                 client_factory=lambda _k: client,
                 sleep_fn=sleeps.append,
+                jitter_fn=lambda base: base,
             )
             with self.assertRaises(ResearchGenerationError) as ctx:
                 ResearchAgent(provider=provider_with_real_client).research("Explain timeouts")
@@ -531,6 +537,7 @@ class TestGeminiDay8Integration(unittest.TestCase):
             settings=settings,
             client_factory=lambda _k: client,
             sleep_fn=sleeps.append,
+            jitter_fn=lambda base: base,
         )
         with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
             with self.assertRaises(ResearchGenerationError) as err_ctx:
@@ -719,10 +726,10 @@ class TestGeminiDay8Integration(unittest.TestCase):
         )
         provider = GeminiResearchProvider(settings=settings, client_factory=lambda _k: client)
 
-        # Deterministic monotonic clock: models.get = 350ms, interactions.create = 1240ms
+        # Deterministic monotonic clock: deadline + models.get (350ms) + interactions.create (1240ms)
         with patch(
             "app.services.gemini_client.time.monotonic",
-            side_effect=[10.0, 10.35, 20.0, 21.24],
+            side_effect=[10.0, 10.0, 10.35, 20.0, 21.24],
         ):
             with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
                 report = ResearchAgent(provider=provider).research("What is Python?")
@@ -865,6 +872,297 @@ class TestGeminiDay8Integration(unittest.TestCase):
         self.assertIn("total_tokens=250", all_log_text)
         for rec in log_ctx.records:
             self.assertIsNone(rec.exc_info)
+
+    def test_models_get_skips_retry_when_shared_deadline_budget_insufficient(self) -> None:
+        clock = {"now": 100.0}
+        sleeps: list[float] = []
+        err_503 = genai_errors.APIError(503, {"error": {"message": "busy"}}, None)
+
+        class _SlowFailModels:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.configs: list[Any] = []
+
+            def get(self, *, model: str, config: Any = None) -> Any:
+                del model
+                self.calls += 1
+                self.configs.append(config)
+                clock["now"] += 86.0  # 186.0 / 190.0 -> 3.5s left after 0.5s sleep (< 5.0s floor)
+                raise err_503
+
+        client = SimpleNamespace(
+            models=_SlowFailModels(),
+            interactions=_SequenceInteractionsAPI([]),
+            closed=False,
+        )
+        client.close = lambda: setattr(client, "closed", True)
+
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_timeout_seconds=60.0,
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.5,
+        )
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: client,
+            sleep_fn=sleeps.append,
+            jitter_fn=lambda base: base,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                with self.assertRaises(ModelUnavailableError):
+                    ResearchAgent(provider=provider).research("Explain retries")
+
+        self.assertEqual(client.models.calls, 1)
+        self.assertEqual(client.models.configs[0], {"http_options": {"timeout": 60000, "retry_options": {"attempts": 1}}})
+        self.assertEqual(client.interactions.calls, [])
+        self.assertEqual(sleeps, [])
+        self.assertTrue(client.closed)
+        msg = log_ctx.records[-1].getMessage()
+        self.assertIn("stage=models.get", msg)
+        self.assertIn("will_retry=False", msg)
+        self.assertIn("skip_reason=deadline_exhausted", msg)
+
+    def test_exhausted_deadline_after_models_get_skips_interactions_create(self) -> None:
+        clock = {"now": 100.0}
+
+        class _SlowOkModels:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get(self, *, model: str, config: Any = None) -> Any:
+                del config
+                self.calls += 1
+                clock["now"] += 90.5  # Exceeds 90s shared deadline
+                return SimpleNamespace(name=f"models/{model}")
+
+        client = SimpleNamespace(
+            models=_SlowOkModels(),
+            interactions=_SequenceInteractionsAPI([]),
+            closed=False,
+        )
+        client.close = lambda: setattr(client, "closed", True)
+
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_timeout_seconds=60.0,
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.5,
+        )
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: client,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                with self.assertRaises(ResearchGenerationError) as ctx:
+                    ResearchAgent(provider=provider).research("Explain deadlines")
+
+        self.assertEqual(client.models.calls, 1)
+        self.assertEqual(client.interactions.calls, [])
+        self.assertTrue(client.closed)
+        self.assertIn("timed out after 60s", str(ctx.exception).lower())
+        last_msg = log_ctx.records[-1].getMessage()
+        self.assertIn("stage=interactions.create", last_msg)
+        self.assertIn("attempt=0", last_msg)
+        self.assertIn("error_category=timeout", last_msg)
+        self.assertIn("will_retry=False", last_msg)
+        self.assertIn("skip_reason=deadline_exhausted", last_msg)
+
+    def test_fast_503_retries_within_budget_and_caps_timeouts_from_remaining_time(self) -> None:
+        clock = {"now": 100.0}
+        sleeps: list[float] = []
+        err_503 = genai_errors.APIError(503, {"error": {"message": "busy"}}, None)
+
+        class _TimedModels:
+            def __init__(self, duration: float) -> None:
+                self.duration = duration
+                self.configs: list[Any] = []
+
+            def get(self, *, model: str, config: Any = None) -> Any:
+                self.configs.append(config)
+                clock["now"] += self.duration
+                return SimpleNamespace(name=f"models/{model}")
+
+        class _TimedInteractions:
+            def __init__(self, fail_duration: float) -> None:
+                self.fail_duration = fail_duration
+                self.calls: list[dict[str, Any]] = []
+
+            def create(self, **kwargs: Any) -> Any:
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    clock["now"] += self.fail_duration
+                    raise err_503
+                clock["now"] += 0.2
+                return SimpleNamespace(status="completed", output_text=_valid_json_str())
+
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_timeout_seconds=60.0,
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.5,
+        )
+
+        # Case 1: fast models.get (0.1s) + fast 503 (0.5s) -> retries once with full 60.0s timeout
+        fast_client = SimpleNamespace(
+            models=_TimedModels(0.1),
+            interactions=_TimedInteractions(0.5),
+            closed=False,
+        )
+        fast_client.close = lambda: setattr(fast_client, "closed", True)
+
+        def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            clock["now"] += delay
+
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: fast_client,
+            sleep_fn=record_sleep,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                report = ResearchAgent(provider=provider).research("Explain fast retry")
+
+        self.assertEqual(report.title, "How Neural Networks Learn")
+        self.assertEqual(len(fast_client.interactions.calls), 2)
+        self.assertEqual(fast_client.interactions.calls[0]["timeout"], 60.0)
+        self.assertEqual(fast_client.interactions.calls[1]["timeout"], 60.0)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 0.25)
+        self.assertLessEqual(sleeps[0], 0.5)
+        self.assertTrue(fast_client.closed)
+        self.assertTrue(
+            any(f"will_retry=True retry_delay_s={sleeps[0]}" in rec.getMessage() for rec in log_ctx.records)
+        )
+
+        # Case 2: slower models.get (40.0s) caps interactions.create timeout to remaining 50.0s
+        clock["now"] = 200.0
+        capped_client = SimpleNamespace(
+            models=_TimedModels(40.0),
+            interactions=_TimedInteractions(0.5),
+            closed=False,
+        )
+        capped_client.close = lambda: setattr(capped_client, "closed", True)
+        capped_provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: capped_client,
+            sleep_fn=lambda d: clock.__setitem__("now", clock["now"] + d),
+            jitter_fn=lambda base: base,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            ResearchAgent(provider=capped_provider).research("Explain timeout cap")
+
+        self.assertEqual(capped_client.interactions.calls[0]["timeout"], 50.0)
+        self.assertAlmostEqual(capped_client.interactions.calls[1]["timeout"], 49.0, places=3)
+        self.assertTrue(capped_client.closed)
+
+    def test_slow_interaction_timeout_skips_retry_and_sleep_overshoot_blocks_extra_call(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_timeout_seconds=60.0,
+            gemini_max_retries=1,
+            gemini_retry_delay_seconds=0.5,
+        )
+
+        # Case 1: slow 60s timeout leaves 29.4s (< 45.0s floor) -> skips retry with no sleep
+        clock = {"now": 100.0}
+        sleeps: list[float] = []
+
+        class _SlowTimeoutInteractions:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def create(self, **kwargs: Any) -> Any:
+                self.calls.append(kwargs)
+                clock["now"] += 60.0
+                raise TimeoutError("Read timed out")
+
+        slow_client = SimpleNamespace(
+            models=_SequenceModelsAPI([SimpleNamespace(name="models/gemini-helium")]),
+            interactions=_SlowTimeoutInteractions(),
+            closed=False,
+        )
+        slow_client.close = lambda: setattr(slow_client, "closed", True)
+        provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: slow_client,
+            sleep_fn=sleeps.append,
+            jitter_fn=lambda base: base,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as log_ctx:
+                with self.assertRaises(ResearchGenerationError) as ctx:
+                    ResearchAgent(provider=provider).research("Explain slow timeout")
+
+        self.assertEqual(len(slow_client.interactions.calls), 1)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(slow_client.closed)
+        self.assertEqual(
+            str(ctx.exception),
+            "Gemini API request timed out after 60s. Please try again.",
+        )
+        last_msg = log_ctx.records[-1].getMessage()
+        self.assertIn("stage=interactions.create", last_msg)
+        self.assertIn("will_retry=False", last_msg)
+        self.assertIn("skip_reason=deadline_exhausted", last_msg)
+
+        # Case 2: clock jumps past deadline during retry sleep -> no second SDK call issued
+        clock["now"] = 200.0
+        overshoot_sleeps: list[float] = []
+        err_503 = genai_errors.APIError(503, {"error": {"message": "busy"}}, None)
+        overshoot_client = SimpleNamespace(
+            models=_SequenceModelsAPI([SimpleNamespace(name="models/gemini-helium")]),
+            interactions=_SequenceInteractionsAPI([err_503]),
+            closed=False,
+        )
+        overshoot_client.close = lambda: setattr(overshoot_client, "closed", True)
+
+        def overshoot_sleep(delay: float) -> None:
+            overshoot_sleeps.append(delay)
+            clock["now"] += 95.0
+
+        overshoot_provider = GeminiResearchProvider(
+            settings=settings,
+            client_factory=lambda _k: overshoot_client,
+            sleep_fn=overshoot_sleep,
+            jitter_fn=lambda base: base,
+        )
+        with patch("app.services.gemini_client.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertLogs("app.services.gemini_client", level="INFO") as overshoot_logs:
+                with self.assertRaises(ResearchGenerationError) as overshoot_ctx:
+                    ResearchAgent(provider=overshoot_provider).research("Explain sleep overshoot")
+
+        self.assertEqual(len(overshoot_client.interactions.calls), 1)
+        self.assertEqual(overshoot_sleeps, [0.5])
+        self.assertTrue(overshoot_client.closed)
+        self.assertIn("timed out after 60s", str(overshoot_ctx.exception).lower())
+        last_overshoot = overshoot_logs.records[-1].getMessage()
+        self.assertIn("stage=interactions.create", last_overshoot)
+        self.assertIn("attempt=1", last_overshoot)
+        self.assertIn("will_retry=False", last_overshoot)
+        self.assertIn("skip_reason=deadline_exhausted", last_overshoot)
+
+    def test_equal_jitter_bounds_and_zero_delay_handling(self) -> None:
+        settings = Settings(
+            gemini_api_key="test-fake-key",
+            gemini_model="gemini-helium",
+            gemini_max_retries=2,
+            gemini_retry_delay_seconds=0.5,
+        )
+        provider = GeminiResearchProvider(settings=settings)
+        self.assertEqual(provider._apply_jitter(0.0), 0.0)
+        for base in (0.25, 0.5, 1.0):
+            for _ in range(50):
+                delay = provider._apply_jitter(base)
+                self.assertGreaterEqual(delay, base * 0.5)
+                self.assertLessEqual(delay, base)
 
 
 if __name__ == "__main__":
