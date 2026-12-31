@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import logging
 import math
 import os
 import threading
@@ -17,6 +18,27 @@ from upstash_ratelimit import Ratelimit, SlidingWindow
 from upstash_redis import Redis
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+
+def _log_rate_limit_unavailable(
+    *,
+    reason: str,
+    check: str | None = None,
+    exc: BaseException | None = None,
+) -> None:
+    """Log Redis rate-limiter unavailability using fixed allowlisted fields only."""
+    fields: dict[str, object] = {
+        "event": "rate_limit_unavailable",
+        "reason": reason,
+    }
+    if check is not None:
+        fields["check"] = check
+    if exc is not None:
+        fields["exception_type"] = type(exc).__name__
+    fields["http_status"] = 503
+    logger.warning("%s", " ".join(f"{key}={value}" for key, value in fields.items()))
 
 
 @dataclass(frozen=True)
@@ -204,11 +226,13 @@ class UpstashRateLimitService:
                     retry_after_seconds=0,
                     bypassed_in_dev=True,
                 )
+            _log_rate_limit_unavailable(reason="not_configured")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Rate limiting service is unavailable because Redis is not configured.",
             )
 
+        active_check = "init"
         try:
             bundle = (
                 self._limiters_factory(settings)
@@ -216,15 +240,16 @@ class UpstashRateLimitService:
                 else _get_limiter_bundle(settings)
             )
             checks = (
-                ("IP burst limit", bundle.ip_burst, urllib.parse.quote(clean_ip, safe="")),
-                ("Per-minute limit", bundle.user_minute, urllib.parse.quote(clean_user, safe="")),
-                ("Daily limit", bundle.user_day, urllib.parse.quote(clean_user, safe="")),
+                ("ip_burst", "IP burst limit", bundle.ip_burst, urllib.parse.quote(clean_ip, safe="")),
+                ("user_minute", "Per-minute limit", bundle.user_minute, urllib.parse.quote(clean_user, safe="")),
+                ("user_day", "Daily limit", bundle.user_day, urllib.parse.quote(clean_user, safe="")),
             )
 
             now = time.time()
             most_restrictive: RateLimitDecision | None = None
 
-            for label, limiter, identifier in checks:
+            for check_name, label, limiter, identifier in checks:
+                active_check = check_name
                 res = limiter.limit(identifier)
                 reset_ts = float(getattr(res, "reset", now + 60.0))
                 retry_after = max(1, int(math.ceil(reset_ts - now)))
@@ -249,6 +274,11 @@ class UpstashRateLimitService:
         except HTTPException:
             raise
         except Exception as exc:
+            _log_rate_limit_unavailable(
+                reason="redis_error",
+                check=active_check,
+                exc=exc,
+            )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Rate limiting service is temporarily unavailable.",

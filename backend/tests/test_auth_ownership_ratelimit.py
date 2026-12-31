@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -802,6 +803,143 @@ class TestAuthOwnershipAndRateLimiting(unittest.TestCase):
                 ),
                 "203.0.113.55",
             )
+
+    def test_rate_limit_logs_not_configured_503_safely(self) -> None:
+        from fastapi import HTTPException
+
+        settings = Settings(
+            app_env="production",
+            cors_origins=("https://app.example.com",),
+            upstash_redis_rest_url=None,
+            upstash_redis_rest_token=None,
+        )
+        service = UpstashRateLimitService(settings=settings)
+        with self.assertLogs("app.core.rate_limit", level="WARNING") as log_ctx:
+            with self.assertRaises(HTTPException) as ctx:
+                service.check_ai_limit(user_id="user_secret_alice", client_ip="203.0.113.42")
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(
+            ctx.exception.detail,
+            "Rate limiting service is unavailable because Redis is not configured.",
+        )
+        self.assertEqual(len(log_ctx.records), 1)
+        rec = log_ctx.records[0]
+        self.assertEqual(rec.levelno, logging.WARNING)
+        self.assertIsNone(rec.exc_info)
+        self.assertEqual(
+            rec.getMessage(),
+            "event=rate_limit_unavailable reason=not_configured http_status=503",
+        )
+        self.assertNotIn("user_secret_alice", rec.getMessage())
+        self.assertNotIn("203.0.113.42", rec.getMessage())
+
+    def test_rate_limit_logs_redis_error_without_leaking_sensitive_fields(self) -> None:
+        from fastapi import HTTPException
+
+        secret_url = "https://secret-redis-host.upstash.io"
+        secret_token = "UPSTASH_SUPER_SECRET_TOKEN_999"
+        secret_user = "user_secret_bob_777"
+        secret_ip = "203.0.113.88"
+
+        class _SensitiveBrokenLimiter:
+            def limit(self, _identifier: str) -> object:
+                raise RuntimeError(
+                    f"POST {secret_url} token={secret_token} user={secret_user} ip={secret_ip}"
+                )
+
+        settings = Settings(
+            app_env="production",
+            cors_origins=("https://app.example.com",),
+            upstash_redis_rest_url=secret_url,
+            upstash_redis_rest_token=secret_token,
+        )
+        service = UpstashRateLimitService(
+            settings=settings,
+            limiters_factory=lambda _cfg: SimpleNamespace(
+                ip_burst=_SensitiveBrokenLimiter(),
+                user_minute=_SensitiveBrokenLimiter(),
+                user_day=_SensitiveBrokenLimiter(),
+            ),
+        )
+        with self.assertLogs("app.core.rate_limit", level="WARNING") as log_ctx:
+            with self.assertRaises(HTTPException) as ctx:
+                service.check_ai_limit(user_id=secret_user, client_ip=secret_ip)
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.detail, "Rate limiting service is temporarily unavailable.")
+        self.assertEqual(len(log_ctx.records), 1)
+        rec = log_ctx.records[0]
+        self.assertEqual(rec.levelno, logging.WARNING)
+        self.assertIsNone(rec.exc_info)
+        msg = rec.getMessage()
+        self.assertEqual(
+            msg,
+            "event=rate_limit_unavailable reason=redis_error check=ip_burst exception_type=RuntimeError http_status=503",
+        )
+        for forbidden in (secret_url, "secret-redis-host.upstash.io", secret_token, secret_user, secret_ip):
+            self.assertNotIn(forbidden, msg)
+            self.assertNotIn(forbidden, str(ctx.exception.detail))
+
+    def test_rate_limit_logs_init_failure_safely(self) -> None:
+        from fastapi import HTTPException
+
+        def _broken_factory(_cfg: Settings) -> object:
+            raise ConnectionError("init failed with https://secret.upstash.io token=abc")
+
+        settings = Settings(
+            app_env="production",
+            cors_origins=("https://app.example.com",),
+            upstash_redis_rest_url="https://secret.upstash.io",
+            upstash_redis_rest_token="secret-token-abc",
+        )
+        service = UpstashRateLimitService(settings=settings, limiters_factory=_broken_factory)
+        with self.assertLogs("app.core.rate_limit", level="WARNING") as log_ctx:
+            with self.assertRaises(HTTPException) as ctx:
+                service.check_ai_limit(user_id="user_init_check", client_ip="198.51.100.10")
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(len(log_ctx.records), 1)
+        msg = log_ctx.records[0].getMessage()
+        self.assertEqual(
+            msg,
+            "event=rate_limit_unavailable reason=redis_error check=init exception_type=ConnectionError http_status=503",
+        )
+        self.assertIsNone(log_ctx.records[0].exc_info)
+        for forbidden in ("secret.upstash.io", "secret-token-abc", "user_init_check", "198.51.100.10"):
+            self.assertNotIn(forbidden, msg)
+
+    def test_rate_limit_429_does_not_emit_unavailable_log(self) -> None:
+        from fastapi import HTTPException
+
+        class _DenyLimiter:
+            def limit(self, _identifier: str) -> object:
+                return SimpleNamespace(allowed=False, limit=10, remaining=0, reset=time.time() + 30.0)
+
+        class _AllowLimiter:
+            def limit(self, _identifier: str) -> object:
+                return SimpleNamespace(allowed=True, limit=20, remaining=19, reset=time.time() + 60.0)
+
+        settings = Settings(
+            app_env="production",
+            cors_origins=("https://app.example.com",),
+            upstash_redis_rest_url="https://fake-redis.upstash.io",
+            upstash_redis_rest_token="fake-token",
+        )
+        service = UpstashRateLimitService(
+            settings=settings,
+            limiters_factory=lambda _cfg: SimpleNamespace(
+                ip_burst=_AllowLimiter(),
+                user_minute=_DenyLimiter(),
+                user_day=_AllowLimiter(),
+            ),
+        )
+        with self.assertNoLogs("app.core.rate_limit", level="WARNING"):
+            with self.assertRaises(HTTPException) as ctx:
+                service.check_ai_limit(user_id="user_throttled", client_ip="203.0.113.9")
+
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn("Retry-After", ctx.exception.headers or {})
 
 
 if __name__ == "__main__":
