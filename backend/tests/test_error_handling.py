@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -32,6 +33,8 @@ from app.db import reset_database_cache  # noqa: E402
 from app.main import (  # noqa: E402
     SafeErrorMiddleware,
     _INTERNAL_ERROR_DETAIL,
+    _QUIET_HTTP_CLIENT_LOGGERS,
+    _configure_logging,
     app,
     outer_exception_handler,
 )
@@ -444,6 +447,54 @@ class TestSafeGlobalExceptionHandling(unittest.TestCase):
                 "event=workflow_stream_failed exception_type=RuntimeError http_status=500",
             )
             self.assertNotIn("WORKER_SECRET_JWT_999", wf_msg)
+
+    def test_configure_logging_quiets_httpx_info_logs_without_affecting_app_logs(self) -> None:
+        root_logger = logging.getLogger()
+        orig_root_level = root_logger.level
+        orig_levels = {name: logging.getLogger(name).level for name in _QUIET_HTTP_CLIENT_LOGGERS}
+        captured: list[logging.LogRecord] = []
+
+        class _MemoryHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured.append(record)
+
+        handler = _MemoryHandler(level=logging.INFO)
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.INFO)
+        self.addCleanup(root_logger.removeHandler, handler)
+        self.addCleanup(root_logger.setLevel, orig_root_level)
+        for name, level in orig_levels.items():
+            self.addCleanup(logging.getLogger(name).setLevel, level)
+            logging.getLogger(name).setLevel(logging.NOTSET)
+
+        # Even with an existing root handler, httpx and httpx2 are pinned to WARNING.
+        self.assertTrue(root_logger.handlers)
+        _configure_logging()
+
+        self.assertEqual(_QUIET_HTTP_CLIENT_LOGGERS, ("httpx", "httpx2"))
+        fake_host = "fake-redis.upstash.example.invalid"
+        for name in _QUIET_HTTP_CLIENT_LOGGERS:
+            client_logger = logging.getLogger(name)
+            self.assertEqual(client_logger.level, logging.WARNING)
+            client_logger.info("HTTP Request: POST https://%s/pipeline 'HTTP/1.1 200 OK'", fake_host)
+            client_logger.warning("Synthetic warning from %s", name)
+
+        app_logger = logging.getLogger("app.main")
+        gemini_logger = logging.getLogger("app.services.gemini_client")
+        self.assertNotEqual(app_logger.level, logging.WARNING)
+        self.assertNotEqual(gemini_logger.level, logging.WARNING)
+        app_logger.info("app_info_check")
+        gemini_logger.info("gemini_info_check")
+
+        messages = [(rec.name, rec.levelno, rec.getMessage()) for rec in captured]
+        for name in _QUIET_HTTP_CLIENT_LOGGERS:
+            self.assertFalse(any(n == name and lvl == logging.INFO for n, lvl, _ in messages))
+            self.assertTrue(any(n == name and lvl == logging.WARNING for n, lvl, _ in messages))
+        self.assertFalse(any(fake_host in msg for _, _, msg in messages))
+        self.assertTrue(any(n == "app.main" and msg == "app_info_check" for n, _, msg in messages))
+        self.assertTrue(
+            any(n == "app.services.gemini_client" and msg == "gemini_info_check" for n, _, msg in messages)
+        )
 
 
 if __name__ == "__main__":

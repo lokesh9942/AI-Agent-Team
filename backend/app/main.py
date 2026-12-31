@@ -22,6 +22,9 @@ from app.core import get_settings
 from app.db import init_database
 
 
+_QUIET_HTTP_CLIENT_LOGGERS: tuple[str, ...] = ("httpx", "httpx2")
+
+
 def _configure_logging() -> None:
     """Ensure application diagnostic logs reach stdout on container platforms like Render."""
     root_logger = logging.getLogger()
@@ -31,6 +34,9 @@ def _configure_logging() -> None:
             stream=sys.stdout,
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
+    # Suppress HTTP client INFO request lines that print upstream hostnames (e.g., Upstash).
+    for logger_name in _QUIET_HTTP_CLIENT_LOGGERS:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 _configure_logging()
