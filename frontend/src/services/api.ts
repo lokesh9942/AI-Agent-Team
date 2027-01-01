@@ -11,6 +11,7 @@ import type {
   MessageRole,
   PlanRequestPayload,
   PlanResponse,
+  RedisHealthResponse,
   ResearchHistoryItem,
   ResearchHistoryListResponse,
   ResearchRequestPayload,
@@ -279,6 +280,54 @@ async function requestJson<T>(
 
 export function checkHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", { method: "GET" }, { requireAuth: false });
+}
+
+const REDIS_UNAVAILABLE_MESSAGES = new Set([
+  "Redis service is not configured.",
+  "Redis service is unavailable.",
+]);
+
+export function isRedisHealthReachable(
+  payload: unknown
+): payload is RedisHealthResponse {
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    (payload as { status?: unknown }).status === "ok" &&
+    (payload as { redis?: unknown }).redis === "reachable"
+  );
+}
+
+export function classifyRedisHealthError(err: unknown): {
+  state: "unavailable" | "error";
+  detail: string;
+} {
+  if (err instanceof ApiClientError) {
+    if (
+      err.statusCode === 503 &&
+      REDIS_UNAVAILABLE_MESSAGES.has(err.message.trim())
+    ) {
+      return { state: "unavailable", detail: err.message };
+    }
+    if (isUnauthorizedError(err)) {
+      return {
+        state: "error",
+        detail: "Authentication required or session expired. Please sign in again.",
+      };
+    }
+    return { state: "error", detail: err.message };
+  }
+  return { state: "error", detail: "Unable to check Redis connectivity." };
+}
+
+export function checkRedisHealth(
+  options?: RequestOptions
+): Promise<RedisHealthResponse> {
+  return requestJson<RedisHealthResponse>(
+    "/health/redis",
+    { method: "GET", signal: options?.signal },
+    { ...options, requireAuth: true }
+  );
 }
 
 export function runResearch(

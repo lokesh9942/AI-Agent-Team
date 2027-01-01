@@ -1,8 +1,10 @@
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   Bot,
+  Database,
   FileText,
   Globe,
   Layers,
@@ -12,6 +14,11 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import {
+  checkRedisHealth,
+  classifyRedisHealthError,
+  isRedisHealthReachable,
+} from "../services/api";
 import type {
   ConversationSummary,
   ExecutionMode,
@@ -58,6 +65,8 @@ function formatDate(isoString: string): string {
   });
 }
 
+type RedisCheckState = "idle" | "loading" | "reachable" | "unavailable" | "error";
+
 export function DashboardView({
   stats,
   tracker,
@@ -75,6 +84,84 @@ export function DashboardView({
   onSelectStarterPrompt,
   onOpenStudio,
 }: DashboardViewProps) {
+  const [redisState, setRedisState] = useState<RedisCheckState>("idle");
+  const [redisDetail, setRedisDetail] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+  const isCheckingRef = useRef(false);
+  const redisAbortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      redisAbortControllerRef.current?.abort();
+      redisAbortControllerRef.current = null;
+      isCheckingRef.current = false;
+    };
+  }, []);
+
+  const handleCheckRedis = async () => {
+    if (isCheckingRef.current) {
+      return;
+    }
+    isCheckingRef.current = true;
+    const controller = new AbortController();
+    redisAbortControllerRef.current = controller;
+    setRedisState("loading");
+    setRedisDetail(null);
+    try {
+      const result = await checkRedisHealth({ signal: controller.signal });
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (isRedisHealthReachable(result)) {
+        setRedisState("reachable");
+        setRedisDetail("Redis responded to PING.");
+      } else {
+        setRedisState("error");
+        setRedisDetail("Unexpected response format from /health/redis.");
+      }
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      const classified = classifyRedisHealthError(err);
+      setRedisState(classified.state);
+      setRedisDetail(classified.detail);
+    } finally {
+      if (redisAbortControllerRef.current === controller) {
+        redisAbortControllerRef.current = null;
+        isCheckingRef.current = false;
+      }
+    }
+  };
+
+  const redisStatusLabel =
+    redisState === "loading"
+      ? "Checking..."
+      : redisState === "reachable"
+        ? "Reachable"
+        : redisState === "unavailable"
+          ? "Unavailable"
+          : redisState === "error"
+            ? "Error"
+            : "Not checked";
+
+  const redisDotClass =
+    redisState === "reachable"
+      ? "bg-emerald-400"
+      : redisState === "unavailable"
+        ? "bg-amber-400"
+        : redisState === "error"
+          ? "bg-rose-400"
+          : redisState === "loading"
+            ? "bg-sky-400 animate-pulse"
+            : "bg-slate-500";
+
   const statusLabel =
     stats.backendOnline === true
       ? "Backend Online"
@@ -217,6 +304,42 @@ export function DashboardView({
                 : "No reports loaded yet"}
             </p>
           </div>
+        </div>
+
+        {/* Manual Redis Connectivity Diagnostic (never auto-polls) */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-slate-950/65 px-3.5 py-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300">
+              <Database className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span>Redis Connectivity</span>
+              <span className="text-[11px] text-slate-400">· Authenticated GET /health/redis</span>
+            </div>
+            <div
+              role="status"
+              aria-live="polite"
+              aria-busy={redisState === "loading"}
+              className="mt-1 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full ${redisDotClass}`}
+              />
+              <span className="font-semibold text-slate-100">{redisStatusLabel}</span>
+              {redisDetail && (
+                <span className="text-[11px] text-slate-400">{redisDetail}</span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleCheckRedis()}
+            disabled={redisState === "loading"}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${redisState === "loading" ? "animate-spin" : ""}`} />
+            <span>{redisState === "loading" ? "Checking..." : "Check Redis"}</span>
+          </button>
         </div>
       </section>
 

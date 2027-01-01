@@ -50,6 +50,11 @@ export interface HealthResponse {
   version: string;
 }
 
+export interface RedisHealthResponse {
+  status: string;
+  redis: string;
+}
+
 export interface ResearchSection {
   heading: string;
   key_points: string[];

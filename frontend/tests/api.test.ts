@@ -6,7 +6,10 @@ import {
   ApiClientError,
   addConversationMessage,
   checkHealth,
+  checkRedisHealth,
+  classifyRedisHealthError,
   extractErrorMessage,
+  isRedisHealthReachable,
   isUnauthorizedError,
   listConversations,
   parseSseDataBlock,
@@ -445,5 +448,218 @@ test("API client attaches Bearer token on REST and SSE calls, keeps /health publ
   await assert.rejects(
     () => listConversations(),
     (err: unknown) => isUnauthorizedError(err)
+  );
+});
+
+test("checkRedisHealth enforces auth, returns reachable status on 200, maps 503/401, and preserves AbortError", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    setApiTokenProvider(null);
+  });
+
+  // 1. Fails closed locally with 401 when no token provider is registered (even if requireAuth: false is passed).
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => checkRedisHealth(),
+    (err: unknown) => isUnauthorizedError(err)
+  );
+  await assert.rejects(
+    () => checkRedisHealth({ requireAuth: false }),
+    (err: unknown) => isUnauthorizedError(err)
+  );
+  assert.equal(fetchCalled, false);
+
+  // 2. Sends Authorization: Bearer <jwt> to GET /health/redis and returns typed payload on 200.
+  setApiTokenProvider(async () => "clerk-redis-jwt-abc");
+  const capturedCalls: Array<{ url: string; method: string | undefined; headers: Record<string, string> }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedCalls.push({
+      url: String(input),
+      method: init?.method,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+    });
+    return new Response(JSON.stringify({ status: "ok", redis: "reachable" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const redis = await checkRedisHealth({ requireAuth: false });
+  assert.deepEqual(redis, { status: "ok", redis: "reachable" });
+  assert.equal(isRedisHealthReachable(redis), true);
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0].url, "http://127.0.0.1:8000/health/redis");
+  assert.equal(capturedCalls[0].method, "GET");
+  assert.equal(capturedCalls[0].headers.Authorization, "Bearer clerk-redis-jwt-abc");
+
+  // 3. Maps Redis-specific 503 responses to unavailable and auth/generic 503 responses to error.
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Redis service is unavailable." }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  await assert.rejects(
+    () => checkRedisHealth(),
+    (err: unknown) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.statusCode, 503);
+      assert.equal(err.message, "Redis service is unavailable.");
+      assert.deepEqual(classifyRedisHealthError(err), {
+        state: "unavailable",
+        detail: "Redis service is unavailable.",
+      });
+      return true;
+    }
+  );
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Redis service is not configured." }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  await assert.rejects(
+    () => checkRedisHealth(),
+    (err: unknown) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.statusCode, 503);
+      assert.deepEqual(classifyRedisHealthError(err), {
+        state: "unavailable",
+        detail: "Redis service is not configured.",
+      });
+      return true;
+    }
+  );
+
+  for (const auth503Message of [
+    "Authentication service is not configured on the server.",
+    "Authentication key service is temporarily unavailable.",
+  ]) {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ detail: auth503Message }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => checkRedisHealth(),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.equal(err.statusCode, 503);
+        assert.deepEqual(classifyRedisHealthError(err), {
+          state: "error",
+          detail: auth503Message,
+        });
+        return true;
+      }
+    );
+  }
+
+  // 4. Handles non-JSON 503/502 responses and empty/non-JSON 200 responses cleanly.
+  for (const statusCode of [503, 502]) {
+    globalThis.fetch = (async () =>
+      new Response("<html>Bad Gateway</html>", {
+        status: statusCode,
+        headers: { "Content-Type": "text/html" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => checkRedisHealth(),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.equal(err.statusCode, statusCode);
+        assert.equal(err.message, `Backend request failed with HTTP ${statusCode}.`);
+        assert.deepEqual(classifyRedisHealthError(err), {
+          state: "error",
+          detail: `Backend request failed with HTTP ${statusCode}.`,
+        });
+        return true;
+      }
+    );
+  }
+
+  for (const rawBody of ["", "<html>Not JSON</html>"]) {
+    globalThis.fetch = (async () =>
+      new Response(rawBody, {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => checkRedisHealth(),
+      (err: unknown) =>
+        err instanceof ApiClientError &&
+        err.statusCode === 200 &&
+        /empty or non-json/i.test(err.message)
+    );
+  }
+
+  // 5. Rejects unexpected 200 payload shapes via isRedisHealthReachable.
+  for (const badPayload of [
+    {},
+    { status: "ok" },
+    { status: "error", redis: "unreachable" },
+    { status: "ok", redis: "degraded" },
+    null,
+    "ok",
+    42,
+  ]) {
+    assert.equal(isRedisHealthReachable(badPayload), false);
+  }
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ status: "error", redis: "unreachable" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+  const unexpectedPayload = await checkRedisHealth();
+  assert.equal(isRedisHealthReachable(unexpectedPayload), false);
+
+  // 6. Maps HTTP 401 and unexpected non-ApiClientError failures cleanly.
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Session token has expired." }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  await assert.rejects(
+    () => checkRedisHealth(),
+    (err: unknown) => {
+      assert.equal(isUnauthorizedError(err), true);
+      assert.deepEqual(classifyRedisHealthError(err), {
+        state: "error",
+        detail: "Authentication required or session expired. Please sign in again.",
+      });
+      return true;
+    }
+  );
+
+  assert.deepEqual(classifyRedisHealthError(new TypeError("boom")), {
+    state: "error",
+    detail: "Unable to check Redis connectivity.",
+  });
+
+  // 7. Preserves AbortError when aborted via options.signal.
+  const controller = new AbortController();
+  controller.abort();
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.signal?.aborted) {
+      const abortErr = new Error("The operation was aborted.");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => checkRedisHealth({ signal: controller.signal }),
+    (err: unknown) => err instanceof Error && err.name === "AbortError"
   );
 });
